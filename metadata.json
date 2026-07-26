@@ -1,0 +1,6 @@
+{
+  "name": "Rubber Plantation Yield & Tapper Analytics",
+  "description": "Advanced site/block-wise, tapper-wise, and date-wise rubber yield and compensation reporting dashboard based on Google Sheets live dataset.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
