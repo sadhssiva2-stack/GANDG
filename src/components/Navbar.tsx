@@ -75,13 +75,13 @@ export const Navbar: React.FC<NavbarProps> = ({
             className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 transition-colors"
             title="Google Sheet Link Configuration"
           >
-            {dataSource === 'live_google_sheet' ? (
+            {dataSource.startsWith('live_') ? (
               <CheckCircle2 className="w-3.5 h-3.5 text-green-400" />
             ) : (
               <FileSpreadsheet className="w-3.5 h-3.5 text-amber-400" />
             )}
             <span className="max-w-[120px] sm:max-w-[180px] truncate font-medium">
-              {dataSource === 'live_google_sheet' ? 'Live Google Sheet' : 'Cached Sheet Data'}
+              {dataSource.startsWith('live_') ? 'Live Google Sheet' : 'Cached Sheet Data'}
             </span>
             <Link2 className="w-3 h-3 text-slate-400" />
           </button>

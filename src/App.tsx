@@ -9,6 +9,10 @@ import {
   calculateDateSummaries,
   exportToCSV
 } from './utils/dataProcessor';
+import {
+  DEFAULT_SHEET_URL,
+  fetchLiveSheetRecords
+} from './utils/csvParser';
 
 import { Navbar } from './components/Navbar';
 import { FilterBar } from './components/FilterBar';
@@ -21,8 +25,6 @@ import { RawDataView } from './components/RawDataView';
 import { SiteBlockA4ReportView } from './components/SiteBlockA4ReportView';
 import { AIInsightsModal } from './components/AIInsightsModal';
 import { SheetLinkModal } from './components/SheetLinkModal';
-
-const DEFAULT_SHEET_URL = 'https://docs.google.com/spreadsheets/d/1fP398BA_uS896Gj1z-_GfLU9YNSadgNQ1EzSX6E64mE/edit?usp=sharing';
 
 export default function App() {
   const [records, setRecords] = useState<TappingRecord[]>(defaultSheetData as TappingRecord[]);
@@ -49,28 +51,56 @@ export default function App() {
     area: 'ALL'
   });
 
-  // Fetch live Google Sheet data from server
+  // Fetch live Google Sheet data (server or client-side direct fallback)
   const syncLiveData = async (targetUrl: string = sheetUrl) => {
     setIsSyncing(true);
     try {
-      const res = await fetch(`/api/sheet-data?url=${encodeURIComponent(targetUrl)}`);
-      const result = await res.json();
-
-      if (res.ok && result.success && Array.isArray(result.data) && result.data.length > 0) {
+      const result = await fetchLiveSheetRecords(targetUrl);
+      if (result.data && result.data.length > 0) {
         setRecords(result.data);
         setDataSource(result.source || 'live_google_sheet');
-        setLastSyncedAt(new Date().toLocaleTimeString());
+        const now = new Date().toLocaleTimeString();
+        setLastSyncedAt(now);
+
+        try {
+          localStorage.setItem('cached_sheet_data', JSON.stringify(result.data));
+          localStorage.setItem('cached_sheet_url', targetUrl);
+          localStorage.setItem('cached_sheet_time', now);
+        } catch (e) {
+          console.warn('Storage quota exceeded:', e);
+        }
       }
     } catch (err) {
-      console.warn('Live sync warning, using local dataset:', err);
+      console.warn('Live sync notice, keeping current dataset:', err);
     } finally {
       setIsSyncing(false);
     }
   };
 
   useEffect(() => {
-    // Initial silent sync check on mount
-    syncLiveData();
+    let initialUrl = DEFAULT_SHEET_URL;
+    try {
+      const savedUrl = localStorage.getItem('cached_sheet_url');
+      if (savedUrl) {
+        setSheetUrl(savedUrl);
+        initialUrl = savedUrl;
+      }
+
+      const savedData = localStorage.getItem('cached_sheet_data');
+      if (savedData) {
+        const parsed = JSON.parse(savedData);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setRecords(parsed);
+          setDataSource('local_cache');
+        }
+      }
+      const savedTime = localStorage.getItem('cached_sheet_time');
+      if (savedTime) setLastSyncedAt(savedTime);
+    } catch (e) {
+      console.warn('Could not restore from localStorage:', e);
+    }
+
+    syncLiveData(initialUrl);
   }, []);
 
   // Compute unique lists for filter dropdowns from all records
