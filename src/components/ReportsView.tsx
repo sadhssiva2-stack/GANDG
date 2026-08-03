@@ -71,20 +71,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
   const [workerSearch, setWorkerSearch] = useState<string>('');
 
   // Selected Pay Slip Modal Worker State
-  const [selectedPaySlipWorker, setSelectedPaySlipWorker] = useState<{
-    workerName: string;
-    roles: string[];
-    sites: string[];
-    tappingDays: number;
-    jobWorkDays: number;
-    tappingOutputKg: number;
-    jobWorkUnits: number;
-    tappingSalary: number;
-    jobWorkSalary: number;
-    totalSalary: number;
-    tappingEntries: TappingRecord[];
-    jobWorkEntries: JobWorkRecord[];
-  } | null>(null);
+  const [selectedPaySlipWorker, setSelectedPaySlipWorker] = useState<any>(null);
 
   // Load All 3 Sheets Data
   useEffect(() => {

@@ -338,7 +338,7 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
             </button>
 
             <button
-              onClick={handleSyncSheet}
+              onClick={() => handleSyncSheet()}
               disabled={isSyncing}
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm transition-all shadow-md hover:shadow-lg disabled:opacity-50"
             >

@@ -385,53 +385,70 @@ export function calculateDateSummaries(records: TappingRecord[]): DateSummary[] 
   return summaries.sort((a, b) => a.isoDate.localeCompare(b.isoDate));
 }
 
-export function exportToCSV(records: TappingRecord[], filename: string = 'rubber_tapping_report.csv') {
+export function exportToCSV(records: any[], filename: string = 'rubber_tapping_report.csv') {
   if (!records || records.length === 0) return;
 
-  const headers = [
-    'DATE',
-    'NAME OF TAPPER',
-    'SITE//BLOCK',
-    'NO OF TREES',
-    'LATEX (KG)',
-    'SCRAP (KG)',
-    'SALARY (INR)',
-    'INCENTIVE (INR)',
-    'SUPERVISOR',
-    'AREA',
-    'TAPPING',
-    'SCHEME',
-    'DISTRICT',
-    'REMARK'
-  ];
+  const first = records[0];
+  let headers: string[] = [];
+  let csvRows: string[] = [];
 
-  const csvRows = [headers.join(',')];
-
-  records.forEach(r => {
-    const row = [
-      `"${r.date}"`,
-      `"${r.tapper.replace(/"/g, '""')}"`,
-      `"${r.siteBlock.replace(/"/g, '""')}"`,
-      r.noOfTrees,
-      r.latex,
-      r.scrap,
-      r.salary,
-      r.incentive,
-      `"${r.supervisor.replace(/"/g, '""')}"`,
-      `"${r.area.replace(/"/g, '""')}"`,
-      `"${r.tapping}"`,
-      `"${r.scheme}"`,
-      `"${r.district}"`,
-      `"${(r.remark || '').replace(/"/g, '""')}"`
+  if (first && typeof first === 'object' && 'tapper' in first && 'siteBlock' in first) {
+    headers = [
+      'DATE',
+      'NAME OF TAPPER',
+      'SITE//BLOCK',
+      'NO OF TREES',
+      'LATEX (KG)',
+      'SCRAP (KG)',
+      'SALARY (INR)',
+      'INCENTIVE (INR)',
+      'SUPERVISOR',
+      'AREA',
+      'TAPPING',
+      'SCHEME',
+      'DISTRICT',
+      'REMARK'
     ];
-    csvRows.push(row.join(','));
-  });
+    csvRows.push(headers.join(','));
+    records.forEach(r => {
+      const row = [
+        `"${r.date}"`,
+        `"${(r.tapper || '').replace(/"/g, '""')}"`,
+        `"${(r.siteBlock || '').replace(/"/g, '""')}"`,
+        r.noOfTrees || 0,
+        r.latex || 0,
+        r.scrap || 0,
+        r.salary || 0,
+        r.incentive || 0,
+        `"${(r.supervisor || '').replace(/"/g, '""')}"`,
+        `"${(r.area || '').replace(/"/g, '""')}"`,
+        `"${r.tapping || ''}"`,
+        `"${r.scheme || ''}"`,
+        `"${r.district || ''}"`,
+        `"${(r.remark || '').replace(/"/g, '""')}"`
+      ];
+      csvRows.push(row.join(','));
+    });
+  } else if (first && typeof first === 'object') {
+    headers = Object.keys(first);
+    csvRows.push(headers.map(h => `"${h.replace(/"/g, '""')}"`).join(','));
+    records.forEach(r => {
+      const row = headers.map(h => {
+        const val = r[h];
+        if (typeof val === 'number') return val;
+        return `"${String(val ?? '').replace(/"/g, '""')}"`;
+      });
+      csvRows.push(row.join(','));
+    });
+  } else {
+    return;
+  }
 
   const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.setAttribute('href', url);
-  link.setAttribute('download', filename);
+  link.setAttribute('download', filename.endsWith('.csv') ? filename : `${filename}.csv`);
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
