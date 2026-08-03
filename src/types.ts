@@ -92,4 +92,112 @@ export interface DateSummary {
   activeSitesCount: number;
 }
 
-export type ActiveTab = 'overview' | 'site_block' | 'tapper' | 'date' | 'ledger' | 'report' | 'insights';
+export type ActiveTab = 'overview' | 'reports' | 'purchase_analysis' | 'site_wise_works' | 'site_block' | 'tapper' | 'date' | 'ledger' | 'report' | 'insights' | 'sheet2';
+
+export interface CustomSheetColumnSummary {
+  header: string;
+  isNumeric: boolean;
+  isDate: boolean;
+  sum: number;
+  avg: number;
+  min: number;
+  max: number;
+  distinctCount: number;
+  sampleValues: string[];
+}
+
+export interface CustomSheetAnalysisResult {
+  sourceUrl: string;
+  fetchedAt: string;
+  totalRows: number;
+  headers: string[];
+  numericHeaders: string[];
+  categoricalHeaders: string[];
+  columnSummaries: CustomSheetColumnSummary[];
+  rows: Record<string, any>[];
+  groupings: {
+    groupByHeader: string;
+    metricHeader: string;
+    data: { name: string; value: number; count: number }[];
+  }[];
+}
+
+export interface PurchaseRecord {
+  id: string;
+  rawId: string | number;
+  date: string;
+  isoDate: string;
+  site: string;
+  noOfBarrels: number;
+  wetWeight: number;
+  drc: number;
+  dryWeight: number;
+  rate: number;
+  amount: number;
+}
+
+export interface PurchaseKPIs {
+  totalPurchases: number;
+  totalAmount: number;
+  totalDryWeight: number;
+  totalWetWeight: number;
+  totalBarrels: number;
+  avgDrc: number;
+  avgRate: number;
+  costPerDryKg: number;
+  uniqueSitesCount: number;
+}
+
+export interface PurchaseSiteSummary {
+  site: string;
+  count: number;
+  totalBarrels: number;
+  totalWetWeight: number;
+  totalDryWeight: number;
+  avgDrc: number;
+  avgRate: number;
+  totalAmount: number;
+  percentOfTotalSpend: number;
+}
+
+export interface JobWorkRecord {
+  id: string;
+  rawId: string | number;
+  date: string;
+  isoDate: string;
+  site: string;
+  jobType: string;
+  worker: string;
+  unitsDone: number;
+  unitType: string;
+  ratePerUnit: number;
+  laborCost: number;
+  materialCost: number;
+  totalAmount: number;
+  status: 'Completed' | 'In Progress' | 'Verified';
+  remarks: string;
+}
+
+export interface JobWorkKPIs {
+  totalJobs: number;
+  totalJobCost: number;
+  totalLaborCost: number;
+  totalMaterialCost: number;
+  totalUnitsCompleted: number;
+  uniqueSitesCount: number;
+  uniqueWorkersCount: number;
+  avgCostPerJob: number;
+}
+
+export interface SiteWorkSummary {
+  site: string;
+  totalJobs: number;
+  totalUnits: number;
+  totalLaborCost: number;
+  totalMaterialCost: number;
+  totalAmount: number;
+  percentOfTotalCost: number;
+  jobTypesList: string[];
+  workersList: string[];
+}
+

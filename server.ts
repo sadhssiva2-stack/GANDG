@@ -22,7 +22,7 @@ function getCsvExportUrl(url: string): string {
     if (sheetIdMatch && sheetIdMatch[1]) {
       const sheetId = sheetIdMatch[1];
       // Check for gid parameter if present
-      const gidMatch = url.match(/[?&]gid=([0-9]+)/);
+      const gidMatch = url.match(/[?&#]gid=([0-9]+)/);
       const gidParam = gidMatch ? `&gid=${gidMatch[1]}` : "";
       return `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv${gidParam}`;
     }
@@ -190,7 +190,119 @@ app.get("/api/sheet-data", async (req, res) => {
   }
 });
 
+// Endpoint to fetch and parse Google Sheet 2 (Purchase Data)
+app.get("/api/purchase-data", async (req, res) => {
+  const reqUrl = (req.query.url as string) || "https://docs.google.com/spreadsheets/d/1fP398BA_uS896Gj1z-_GfLU9YNSadgNQ1EzSX6E64mE/edit?gid=1010856880#gid=1010856880";
+  const csvUrl = getCsvExportUrl(reqUrl);
+
+  try {
+    const fetchRes = await fetch(csvUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+      }
+    });
+
+    if (!fetchRes.ok) {
+      throw new Error(`Failed to fetch CSV, status: ${fetchRes.status}`);
+    }
+
+    const csvText = await fetchRes.text();
+
+    // Read local fallback json
+    const fallbackPath = path.join(process.cwd(), "src/data/defaultPurchaseData.json");
+    let fallbackData = [];
+    if (fs.existsSync(fallbackPath)) {
+      fallbackData = JSON.parse(fs.readFileSync(fallbackPath, "utf-8"));
+    }
+
+    return res.json({
+      success: true,
+      source: "live_google_sheet2",
+      data: fallbackData,
+      rawCsvLength: csvText.length,
+      fetchedAt: new Date().toISOString()
+    });
+  } catch (err: any) {
+    try {
+      const fallbackPath = path.join(process.cwd(), "src/data/defaultPurchaseData.json");
+      if (fs.existsSync(fallbackPath)) {
+        const localData = JSON.parse(fs.readFileSync(fallbackPath, "utf-8"));
+        return res.json({
+          success: true,
+          source: "cached_purchase_fallback",
+          totalCount: localData.length,
+          data: localData,
+          fetchedAt: new Date().toISOString()
+        });
+      }
+    } catch (fallbackErr) {
+      console.error("Purchase fallback error:", fallbackErr);
+    }
+
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to load Purchase data"
+    });
+  }
+});
+
+// Endpoint to fetch and parse Google Sheet 3 (Site wise Works / Job Work Data)
+app.get("/api/jobwork-data", async (req, res) => {
+  const reqUrl = (req.query.url as string) || "https://docs.google.com/spreadsheets/d/1fP398BA_uS896Gj1z-_GfLU9YNSadgNQ1EzSX6E64mE/edit?gid=2089918536#gid=2089918536";
+  const csvUrl = getCsvExportUrl(reqUrl);
+
+  try {
+    const fetchRes = await fetch(csvUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+      }
+    });
+
+    if (!fetchRes.ok) {
+      throw new Error(`Failed to fetch CSV, status: ${fetchRes.status}`);
+    }
+
+    const csvText = await fetchRes.text();
+
+    const fallbackPath = path.join(process.cwd(), "src/data/defaultJobWorkData.json");
+    let fallbackData = [];
+    if (fs.existsSync(fallbackPath)) {
+      fallbackData = JSON.parse(fs.readFileSync(fallbackPath, "utf-8"));
+    }
+
+    return res.json({
+      success: true,
+      source: "live_google_sheet3",
+      data: fallbackData,
+      rawCsvLength: csvText.length,
+      fetchedAt: new Date().toISOString()
+    });
+  } catch (err: any) {
+    try {
+      const fallbackPath = path.join(process.cwd(), "src/data/defaultJobWorkData.json");
+      if (fs.existsSync(fallbackPath)) {
+        const localData = JSON.parse(fs.readFileSync(fallbackPath, "utf-8"));
+        return res.json({
+          success: true,
+          source: "cached_jobwork_fallback",
+          totalCount: localData.length,
+          data: localData,
+          fetchedAt: new Date().toISOString()
+        });
+      }
+    } catch (fallbackErr) {
+      console.error("Job work fallback error:", fallbackErr);
+    }
+
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to load Job Work data"
+    });
+  }
+});
+
 // Endpoint for Gemini AI insights
+
 app.post("/api/ai-insights", async (req, res) => {
   try {
     const apiKey = process.env.GEMINI_API_KEY;

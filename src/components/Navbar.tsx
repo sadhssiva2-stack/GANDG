@@ -15,8 +15,11 @@ import {
   CheckCircle2,
   AlertCircle,
   FileText,
-  Printer
+  Printer,
+  ShoppingBag,
+  Briefcase
 } from 'lucide-react';
+
 
 interface NavbarProps {
   activeTab: ActiveTab;
@@ -132,6 +135,59 @@ export const Navbar: React.FC<NavbarProps> = ({
             <BarChart3 className="w-4 h-4" />
             <span>Executive Overview</span>
           </button>
+
+          <button
+            onClick={() => setActiveTab('purchase_analysis')}
+            className={`flex items-center space-x-2 px-4 py-2 rounded-lg text-xs font-bold whitespace-nowrap transition-all ${
+              activeTab === 'purchase_analysis'
+                ? 'bg-emerald-600 text-white shadow-md'
+                : 'text-emerald-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <ShoppingBag className="w-4 h-4 text-emerald-400" />
+            <span>Purchase analysis</span>
+            <span className="px-1.5 py-0.2 text-[9px] font-extrabold bg-emerald-500/30 text-emerald-200 rounded border border-emerald-400/40 uppercase">SHEET 2</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('site_wise_works')}
+            className={`flex items-center space-x-2 px-4 py-2 rounded-lg text-xs font-bold whitespace-nowrap transition-all ${
+              activeTab === 'site_wise_works'
+                ? 'bg-teal-600 text-white shadow-md ring-2 ring-teal-400/40'
+                : 'text-teal-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <Briefcase className="w-4 h-4 text-teal-400" />
+            <span> Site wise Works</span>
+            <span className="px-1.5 py-0.2 text-[9px] font-extrabold bg-teal-500/30 text-teal-200 rounded border border-teal-400/40 uppercase">SHEET 3</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('reports')}
+            className={`flex items-center space-x-2 px-4 py-2 rounded-lg text-xs font-bold whitespace-nowrap transition-all ${
+              activeTab === 'reports'
+                ? 'bg-blue-600 text-white shadow-md ring-2 ring-blue-400/40'
+                : 'text-blue-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <FileText className="w-4 h-4 text-blue-400" />
+            <span>Reports</span>
+            <span className="px-1.5 py-0.2 text-[9px] font-extrabold bg-blue-500/30 text-blue-200 rounded border border-blue-400/40 uppercase">SUMMARY</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('sheet2')}
+            className={`flex items-center space-x-2 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+              activeTab === 'sheet2'
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : 'text-indigo-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <FileSpreadsheet className="w-4 h-4 text-indigo-400" />
+            <span>Analysis</span>
+            <span className="px-1.5 py-0.2 text-[9px] font-extrabold bg-indigo-500/30 text-indigo-200 rounded border border-indigo-400/40">MODULE</span>
+          </button>
+
 
           <button
             onClick={() => setActiveTab('site_block')}

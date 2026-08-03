@@ -23,7 +23,12 @@ import { TapperView } from './components/TapperView';
 import { DateView } from './components/DateView';
 import { RawDataView } from './components/RawDataView';
 import { SiteBlockA4ReportView } from './components/SiteBlockA4ReportView';
+import { Sheet2AnalysisView } from './components/Sheet2AnalysisView';
+import { PurchaseAnalysisView } from './components/PurchaseAnalysisView';
+import { SiteWiseWorksView } from './components/SiteWiseWorksView';
+import { ReportsView } from './components/ReportsView';
 import { AIInsightsModal } from './components/AIInsightsModal';
+
 import { SheetLinkModal } from './components/SheetLinkModal';
 
 export default function App() {
@@ -220,7 +225,20 @@ export default function App() {
         <KPICards stats={stats} />
 
         {/* Tab Content Views */}
+        {activeTab === 'reports' && (
+          <ReportsView mainSheetRecords={filteredRecords} />
+        )}
+
+        {activeTab === 'site_wise_works' && (
+          <SiteWiseWorksView />
+        )}
+
+        {activeTab === 'purchase_analysis' && (
+          <PurchaseAnalysisView />
+        )}
+
         {activeTab === 'overview' && (
+
           <OverviewView
             stats={stats}
             siteSummaries={siteSummaries}
@@ -237,6 +255,10 @@ export default function App() {
             }}
             onOpenAiInsights={() => setShowAiModal(true)}
           />
+        )}
+
+        {activeTab === 'sheet2' && (
+          <Sheet2AnalysisView mainSheetRecords={filteredRecords} />
         )}
 
         {activeTab === 'site_block' && (

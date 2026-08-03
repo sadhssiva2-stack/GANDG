@@ -1,4 +1,18 @@
-import { TappingRecord, FilterState, KPIStats, SiteBlockSummary, TapperSummary, DateSummary } from '../types';
+import { 
+  TappingRecord, 
+  FilterState, 
+  KPIStats, 
+  SiteBlockSummary, 
+  TapperSummary, 
+  DateSummary, 
+  PurchaseRecord, 
+  PurchaseKPIs, 
+  PurchaseSiteSummary,
+  JobWorkRecord,
+  JobWorkKPIs,
+  SiteWorkSummary 
+} from '../types';
+
 
 export function formatCurrency(amount: number): string {
   return new Intl.NumberFormat('en-IN', {
@@ -422,3 +436,271 @@ export function exportToCSV(records: TappingRecord[], filename: string = 'rubber
   link.click();
   document.body.removeChild(link);
 }
+
+export function calculatePurchaseKPIs(records: PurchaseRecord[]): PurchaseKPIs {
+  let totalAmount = 0;
+  let totalDryWeight = 0;
+  let totalWetWeight = 0;
+  let totalBarrels = 0;
+  let sumDrc = 0;
+  let sumRate = 0;
+  const sites = new Set<string>();
+
+  records.forEach(r => {
+    totalAmount += r.amount;
+    totalDryWeight += r.dryWeight;
+    totalWetWeight += r.wetWeight;
+    totalBarrels += r.noOfBarrels;
+    sumDrc += r.drc;
+    sumRate += r.rate;
+    if (r.site) sites.add(r.site);
+  });
+
+  const count = records.length;
+  const avgDrc = count > 0 ? sumDrc / count : 0;
+  const avgRate = count > 0 ? sumRate / count : 0;
+  const costPerDryKg = totalDryWeight > 0 ? totalAmount / totalDryWeight : 0;
+
+  return {
+    totalPurchases: count,
+    totalAmount,
+    totalDryWeight,
+    totalWetWeight,
+    totalBarrels,
+    avgDrc,
+    avgRate,
+    costPerDryKg,
+    uniqueSitesCount: sites.size
+  };
+}
+
+export function calculatePurchaseSiteSummaries(records: PurchaseRecord[]): PurchaseSiteSummary[] {
+  const map = new Map<string, {
+    site: string;
+    count: number;
+    totalBarrels: number;
+    totalWetWeight: number;
+    totalDryWeight: number;
+    sumDrc: number;
+    sumRate: number;
+    totalAmount: number;
+  }>();
+
+  let grandTotalAmount = 0;
+
+  records.forEach(r => {
+    const siteKey = r.site || 'Unspecified Site';
+    if (!map.has(siteKey)) {
+      map.set(siteKey, {
+        site: siteKey,
+        count: 0,
+        totalBarrels: 0,
+        totalWetWeight: 0,
+        totalDryWeight: 0,
+        sumDrc: 0,
+        sumRate: 0,
+        totalAmount: 0
+      });
+    }
+    const cur = map.get(siteKey)!;
+    cur.count += 1;
+    cur.totalBarrels += r.noOfBarrels;
+    cur.totalWetWeight += r.wetWeight;
+    cur.totalDryWeight += r.dryWeight;
+    cur.sumDrc += r.drc;
+    cur.sumRate += r.rate;
+    cur.totalAmount += r.amount;
+    grandTotalAmount += r.amount;
+  });
+
+  return Array.from(map.values()).map(s => ({
+    site: s.site,
+    count: s.count,
+    totalBarrels: s.totalBarrels,
+    totalWetWeight: s.totalWetWeight,
+    totalDryWeight: s.totalDryWeight,
+    avgDrc: s.count > 0 ? s.sumDrc / s.count : 0,
+    avgRate: s.count > 0 ? s.sumRate / s.count : 0,
+    totalAmount: s.totalAmount,
+    percentOfTotalSpend: grandTotalAmount > 0 ? (s.totalAmount / grandTotalAmount) * 100 : 0
+  })).sort((a, b) => b.totalAmount - a.totalAmount);
+}
+
+export function exportPurchaseToCSV(records: PurchaseRecord[], filename: string = 'rubber_purchase_report.csv') {
+  const headers = [
+    'ID',
+    'DATE',
+    'SITE / SUPPLIER',
+    'NO OF BARRELS',
+    'WET WEIGHT (KG)',
+    'DRC (%)',
+    'DRY WEIGHT (KG)',
+    'RATE (INR/KG)',
+    'TOTAL AMOUNT (INR)'
+  ];
+
+  const csvRows = [headers.join(',')];
+
+  records.forEach(r => {
+    const row = [
+      `"${r.rawId}"`,
+      `"${r.date}"`,
+      `"${r.site.replace(/"/g, '""')}"`,
+      r.noOfBarrels,
+      r.wetWeight,
+      r.drc,
+      r.dryWeight,
+      r.rate,
+      r.amount
+    ];
+    csvRows.push(row.join(','));
+  });
+
+  const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.setAttribute('href', url);
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+export function calculateJobWorkKPIs(records: JobWorkRecord[]): JobWorkKPIs {
+  let totalLaborCost = 0;
+  let totalMaterialCost = 0;
+  let totalJobCost = 0;
+  let totalUnitsCompleted = 0;
+  const sites = new Set<string>();
+  const workers = new Set<string>();
+
+  records.forEach(r => {
+    totalLaborCost += r.laborCost;
+    totalMaterialCost += r.materialCost;
+    totalJobCost += r.totalAmount;
+    totalUnitsCompleted += r.unitsDone;
+    if (r.site) sites.add(r.site);
+    if (r.worker) workers.add(r.worker);
+  });
+
+  const count = records.length;
+  const avgCostPerJob = count > 0 ? totalJobCost / count : 0;
+
+  return {
+    totalJobs: count,
+    totalJobCost,
+    totalLaborCost,
+    totalMaterialCost,
+    totalUnitsCompleted,
+    uniqueSitesCount: sites.size,
+    uniqueWorkersCount: workers.size,
+    avgCostPerJob
+  };
+}
+
+export function calculateSiteWorkSummaries(records: JobWorkRecord[]): SiteWorkSummary[] {
+  const map = new Map<string, {
+    site: string;
+    totalJobs: number;
+    totalUnits: number;
+    totalLaborCost: number;
+    totalMaterialCost: number;
+    totalAmount: number;
+    jobTypes: Set<string>;
+    workers: Set<string>;
+  }>();
+
+  let grandTotalAmount = 0;
+
+  records.forEach(r => {
+    const siteKey = r.site || 'Unspecified Site';
+    if (!map.has(siteKey)) {
+      map.set(siteKey, {
+        site: siteKey,
+        totalJobs: 0,
+        totalUnits: 0,
+        totalLaborCost: 0,
+        totalMaterialCost: 0,
+        totalAmount: 0,
+        jobTypes: new Set(),
+        workers: new Set()
+      });
+    }
+
+    const cur = map.get(siteKey)!;
+    cur.totalJobs += 1;
+    cur.totalUnits += r.unitsDone;
+    cur.totalLaborCost += r.laborCost;
+    cur.totalMaterialCost += r.materialCost;
+    cur.totalAmount += r.totalAmount;
+    grandTotalAmount += r.totalAmount;
+
+    if (r.jobType) cur.jobTypes.add(r.jobType);
+    if (r.worker) cur.workers.add(r.worker);
+  });
+
+  return Array.from(map.values()).map(s => ({
+    site: s.site,
+    totalJobs: s.totalJobs,
+    totalUnits: s.totalUnits,
+    totalLaborCost: s.totalLaborCost,
+    totalMaterialCost: s.totalMaterialCost,
+    totalAmount: s.totalAmount,
+    percentOfTotalCost: grandTotalAmount > 0 ? (s.totalAmount / grandTotalAmount) * 100 : 0,
+    jobTypesList: Array.from(s.jobTypes),
+    workersList: Array.from(s.workers)
+  })).sort((a, b) => b.totalAmount - a.totalAmount);
+}
+
+export function exportJobWorkToCSV(records: JobWorkRecord[], filename: string = 'site_wise_job_work_report.csv') {
+  const headers = [
+    'JOB ID',
+    'DATE',
+    'SITE / LOCATION',
+    'JOB TYPE',
+    'WORKER / CONTRACTOR',
+    'UNITS DONE',
+    'UNIT TYPE',
+    'RATE PER UNIT',
+    'LABOUR COST PER TREE (INR)',
+    'LABOR COST (INR)',
+    'MATERIAL COST (INR)',
+    'TOTAL AMOUNT (INR)',
+    'STATUS',
+    'REMARKS'
+  ];
+
+  const csvRows = [headers.join(',')];
+
+  records.forEach(r => {
+    const laborCostPerTree = r.unitsDone > 0 ? Number((r.laborCost / r.unitsDone).toFixed(2)) : r.ratePerUnit;
+    const row = [
+      `"${r.rawId}"`,
+      `"${r.date}"`,
+      `"${r.site.replace(/"/g, '""')}"`,
+      `"${r.jobType.replace(/"/g, '""')}"`,
+      `"${r.worker.replace(/"/g, '""')}"`,
+      r.unitsDone,
+      `"${r.unitType}"`,
+      r.ratePerUnit,
+      laborCostPerTree,
+      r.laborCost,
+      r.materialCost,
+      r.totalAmount,
+      `"${r.status}"`,
+      `"${(r.remarks || '').replace(/"/g, '""')}"`
+    ];
+    csvRows.push(row.join(','));
+  });
+
+  const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.setAttribute('href', url);
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+

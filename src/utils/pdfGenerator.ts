@@ -116,51 +116,112 @@ export async function generateAndDownloadPdf(targetId: string, defaultFileName: 
 }
 
 /**
- * Opens a print dialog for the specified DOM element.
+ * Opens a clean print document in a popup window/tab and launches the native printer selection dialog box.
  */
 export function printReportElement(targetId: string, title: string = 'Report Statement') {
   const element = document.getElementById(targetId);
-  if (!element) {
-    window.print();
-    return;
-  }
+  const contentHtml = element ? element.innerHTML : '<p>No content available for printing.</p>';
 
+  const cleanTitle = title.replace(/[^a-zA-Z0-9 _-]/g, '');
+
+  const printDocumentHtml = `
+    <!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>${cleanTitle}</title>
+        <script src="https://cdn.tailwindcss.com"></script>
+        <style>
+          @page { size: A4 portrait; margin: 8mm; }
+          body {
+            background-color: #ffffff !important;
+            color: #0f172a !important;
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            margin: 0;
+            padding: 16px;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
+          .no-print, .no-print-floating {
+            display: block;
+          }
+          @media print {
+            .no-print, .no-print-floating {
+              display: none !important;
+            }
+            body {
+              padding: 0 !important;
+              margin: 0 !important;
+            }
+          }
+          table { width: 100%; border-collapse: collapse; margin-top: 8px; margin-bottom: 8px; }
+          th, td { border: 1px solid #cbd5e1; padding: 6px 8px; font-size: 11px; text-align: left; }
+          th { background-color: #f1f5f9 !important; font-weight: 700; color: #0f172a; }
+        </style>
+      </head>
+      <body>
+        <div class="no-print-floating" style="position: fixed; top: 16px; right: 16px; z-index: 999999;">
+          <button
+            onclick="window.focus(); window.print();"
+            style="background: #059669; color: #ffffff; font-weight: 800; padding: 12px 22px; border-radius: 12px; border: none; cursor: pointer; font-size: 14px; box-shadow: 0 10px 25px -5px rgba(5,150,105,0.4); font-family: sans-serif;"
+          >
+            🖨️ Select Printer &amp; Print Document Now
+          </button>
+        </div>
+
+        <div id="print-content-wrapper">
+          ${contentHtml}
+        </div>
+
+        <script>
+          window.addEventListener('DOMContentLoaded', function() {
+            setTimeout(function() {
+              window.focus();
+              try {
+                window.print();
+              } catch (e) {
+                console.log('Auto print trigger notice:', e);
+              }
+            }, 300);
+          });
+        </script>
+      </body>
+    </html>
+  `;
+
+  // 1. Primary Method: Open in a clean popup window
   try {
-    const printWin = window.open('', '_blank', 'width=950,height=1200');
+    const printWin = window.open('', '_blank', 'width=1000,height=1200,scrollbars=yes,resizable=yes');
     if (printWin) {
-      printWin.document.write(`
-        <!DOCTYPE html>
-        <html>
-          <head>
-            <title>${title}</title>
-            <script src="https://cdn.tailwindcss.com"></script>
-            <style>
-              @page { size: A4 portrait; margin: 10mm; }
-              body { background: white !important; font-family: system-ui, -apple-system, sans-serif; color: black; padding: 20px; }
-              .no-print { display: none !important; }
-            </style>
-          </head>
-          <body class="bg-white flex justify-center">
-            <div style="width: 100%; max-width: 820px;">
-              ${element.innerHTML}
-            </div>
-            <script>
-              window.onload = function() {
-                setTimeout(function() {
-                  window.print();
-                }, 400);
-              };
-            </script>
-          </body>
-        </html>
-      `);
+      printWin.document.open();
+      printWin.document.write(printDocumentHtml);
       printWin.document.close();
+      printWin.focus();
       return;
     }
   } catch (err) {
-    console.error('Popup print failed:', err);
+    console.warn('Popup print window blocked:', err);
   }
 
-  // Fallback to direct print
-  window.print();
+  // 2. Secondary Method: Open via Blob URL
+  try {
+    const blob = new Blob([printDocumentHtml], { type: 'text/html;charset=utf-8' });
+    const blobUrl = URL.createObjectURL(blob);
+    const blobWin = window.open(blobUrl, '_blank');
+    if (blobWin) {
+      blobWin.focus();
+      return;
+    }
+  } catch (blobErr) {
+    console.warn('Blob URL window open failed:', blobErr);
+  }
+
+  // 3. Direct window.print fallback
+  try {
+    window.focus();
+    window.print();
+  } catch (directErr) {
+    console.error('Direct window.print failed:', directErr);
+  }
 }

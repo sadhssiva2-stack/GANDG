@@ -334,18 +334,17 @@ export const SiteBlockA4ReportView: React.FC<SiteBlockA4ReportViewProps> = ({
 
       await generateAndDownloadPdf('printable-a4-sheet', fileName);
       setPdfSuccessToast(`A4 PDF document downloaded successfully as ${fileName}`);
-      setTimeout(() => setPdfSuccessToast(null), 6000);
+      setTimeout(() => setPdfSuccessToast(null), 7000);
     } catch (err) {
       console.error('PDF Generation failed:', err);
-      handlePrint();
     } finally {
       setIsGeneratingPdf(false);
     }
   };
 
-  // Robust Print Handler
+  // Robust Print Handler (Opens clean print document & launches system printer selection dialog)
   const handlePrint = () => {
-    printReportElement('printable-a4-sheet', 'G AND G RUBBERS ESTATE — Site Block A4 Report');
+    printReportElement('printable-a4-sheet', 'G_AND_G_RUBBERS_ESTATE_Site_Block_A4_Report');
   };
 
   // Export report CSV
