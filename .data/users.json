@@ -1,0 +1,34 @@
+{
+  "users": [
+    {
+      "id": "usr-super-admin-sadh",
+      "username": "sadh",
+      "fullName": "Sadh (Super Admin)",
+      "category": "Super Admin",
+      "passwordHash": "3d7d9d59f94510524c44af164bee38b0:2ed82638e9c7b3bd8b0ddda6b94f3f16d638c3d5f3c440bc5a1114edb37b9ff6ef69d6844aecd7210661ba18131ade5a79b9842d88c6997cca273da7b4257b45",
+      "allowedTabs": [
+        "overview",
+        "attendance",
+        "data_entry",
+        "daily_tapping_entry",
+        "tapping_planner",
+        "latex_purchase",
+        "tapping_report",
+        "reports",
+        "task_management",
+        "purchase_analysis",
+        "site_wise_works",
+        "sheet2",
+        "site_block",
+        "report",
+        "tapper",
+        "date",
+        "ledger",
+        "user_management"
+      ],
+      "active": true,
+      "createdBy": "system",
+      "createdAt": "2026-12-03T07:16:00.000Z"
+    }
+  ]
+}

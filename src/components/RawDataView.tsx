@@ -64,7 +64,8 @@ export const RawDataView: React.FC<RawDataViewProps> = ({ records, onAddRecord, 
   });
 
   const totalPages = Math.ceil(filtered.length / pageSize) || 1;
-  const paginated = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  const safePage = Math.min(currentPage, totalPages);
+  const paginated = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   const handleSort = (field: keyof TappingRecord) => {
     if (sortField === field) {
@@ -222,7 +223,7 @@ export const RawDataView: React.FC<RawDataViewProps> = ({ records, onAddRecord, 
         <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600 font-medium">
           <div className="flex items-center space-x-3">
             <span>
-              Page <strong className="text-slate-900 font-bold">{currentPage}</strong> of{' '}
+              Page <strong className="text-slate-900 font-bold">{safePage}</strong> of{' '}
               <strong className="text-slate-900 font-bold">{totalPages}</strong> ({filtered.length} items)
             </span>
             <select
@@ -242,15 +243,15 @@ export const RawDataView: React.FC<RawDataViewProps> = ({ records, onAddRecord, 
 
           <div className="flex items-center space-x-2">
             <button
-              onClick={() => setCurrentPage(prev => Math.max(prev - 1, 1))}
-              disabled={currentPage === 1}
+              onClick={() => setCurrentPage(Math.max(safePage - 1, 1))}
+              disabled={safePage === 1}
               className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 disabled:opacity-40 hover:bg-slate-100 shadow-sm"
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
             <button
-              onClick={() => setCurrentPage(prev => Math.min(prev + 1, totalPages))}
-              disabled={currentPage === totalPages}
+              onClick={() => setCurrentPage(Math.min(safePage + 1, totalPages))}
+              disabled={safePage === totalPages}
               className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 disabled:opacity-40 hover:bg-slate-100 shadow-sm"
             >
               <ChevronRight className="w-4 h-4" />

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { KPIStats } from '../types';
 import { Sparkles, X, Loader2, Bot, CheckCircle, RefreshCw } from 'lucide-react';
+import { authFetch } from '../utils/authSession';
 
 interface AIInsightsModalProps {
   isOpen: boolean;
@@ -46,7 +47,7 @@ export const AIInsightsModal: React.FC<AIInsightsModalProps> = ({
         activeSites: stats.activeSitesCount
       };
 
-      const res = await fetch('/api/ai-insights', {
+      const res = await authFetch('/api/ai-insights', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ summary: summaryPayload })

@@ -43,29 +43,71 @@ import {
   Legend 
 } from 'recharts';
 
+import defaultPurchaseData from '../data/defaultPurchaseData.json';
+import defaultJobWorkData from '../data/defaultJobWorkData.json';
+
 interface ReportsViewProps {
   mainSheetRecords: TappingRecord[];
+  purchaseRecords?: PurchaseRecord[];
+  jobWorkRecords?: JobWorkRecord[];
 }
 
-export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) => {
+export const ReportsView: React.FC<ReportsViewProps> = ({
+  mainSheetRecords,
+  purchaseRecords: propPurchaseRecords,
+  jobWorkRecords: propJobWorkRecords
+}) => {
   // Active Report Sub-Tab
   const [activeReportTab, setActiveReportTab] = useState<'site_wise' | 'labour_salary'>('site_wise');
 
   // Sheet 2 & Sheet 3 State
-  const [purchaseRecords, setPurchaseRecords] = useState<PurchaseRecord[]>([]);
-  const [jobWorkRecords, setJobWorkRecords] = useState<JobWorkRecord[]>([]);
-  const [isLoadingSheets, setIsLoadingSheets] = useState<boolean>(true);
+  const [purchaseRecords, setPurchaseRecords] = useState<PurchaseRecord[]>(() => {
+    if (propPurchaseRecords && propPurchaseRecords.length > 0) return propPurchaseRecords;
+    try {
+      const cachedPur = localStorage.getItem('cached_purchase_data');
+      if (cachedPur) {
+        const parsed = JSON.parse(cachedPur);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch (e) {}
+    return (defaultPurchaseData as PurchaseRecord[]) || [];
+  });
+  const [jobWorkRecords, setJobWorkRecords] = useState<JobWorkRecord[]>(() => {
+    if (propJobWorkRecords && propJobWorkRecords.length > 0) return propJobWorkRecords;
+    try {
+      const cachedJob = localStorage.getItem('cached_jobwork_data');
+      if (cachedJob) {
+        const parsed = JSON.parse(cachedJob);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch (e) {}
+    return (defaultJobWorkData as JobWorkRecord[]) || [];
+  });
+  const [isLoadingSheets, setIsLoadingSheets] = useState<boolean>(false);
 
-  // 1. SITE-WISE REPORT FILTERS
-  const [siteStartDate, setSiteStartDate] = useState<string>('2026-05-01');
-  const [siteEndDate, setSiteEndDate] = useState<string>('2026-05-31');
+  // Sync with parent App state whenever live Sheet 2 / Sheet 3 data updates
+  useEffect(() => {
+    if (propPurchaseRecords && propPurchaseRecords.length > 0) {
+      setPurchaseRecords(propPurchaseRecords);
+    }
+  }, [propPurchaseRecords]);
+
+  useEffect(() => {
+    if (propJobWorkRecords && propJobWorkRecords.length > 0) {
+      setJobWorkRecords(propJobWorkRecords);
+    }
+  }, [propJobWorkRecords]);
+
+  // 1. SITE-WISE REPORT FILTERS (Default to All Time so Sheet 1, 2 & 3 all load)
+  const [siteStartDate, setSiteStartDate] = useState<string>('');
+  const [siteEndDate, setSiteEndDate] = useState<string>('');
   const [siteDatePreset, setSiteDatePreset] = useState<string>('ALL');
   const [selectedSite, setSelectedSite] = useState<string>('ALL');
   const [siteSearch, setSiteSearch] = useState<string>('');
 
-  // 2. LABOUR SALARY REPORT FILTERS
-  const [startDate, setStartDate] = useState<string>('2026-05-01');
-  const [endDate, setEndDate] = useState<string>('2026-05-31');
+  // 2. LABOUR SALARY REPORT FILTERS (Default to All Time)
+  const [startDate, setStartDate] = useState<string>('');
+  const [endDate, setEndDate] = useState<string>('');
   const [datePreset, setDatePreset] = useState<string>('ALL');
   const [selectedWorker, setSelectedWorker] = useState<string>('ALL');
   const [workerSearch, setWorkerSearch] = useState<string>('');
@@ -73,37 +115,24 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
   // Selected Pay Slip Modal Worker State
   const [selectedPaySlipWorker, setSelectedPaySlipWorker] = useState<any>(null);
 
-  // Load All 3 Sheets Data
+  // Ensure live Sheet 2 & Sheet 3 data are fetched if parent did not supply them
   useEffect(() => {
     let isMounted = true;
     async function loadAllSheetsData() {
       setIsLoadingSheets(true);
       try {
-        // Load Sheet 2 (Purchases)
-        let purData: PurchaseRecord[] = [];
-        const cachedPur = localStorage.getItem('cached_purchase_data');
-        if (cachedPur) {
-          try { purData = JSON.parse(cachedPur); } catch (e) {}
-        }
-        if (!purData || purData.length === 0) {
-          const res = await fetchLivePurchaseRecords(DEFAULT_PURCHASE_SHEET_URL);
-          purData = res.data;
-        }
-
-        // Load Sheet 3 (Job Works)
-        let jobData: JobWorkRecord[] = [];
-        const cachedJob = localStorage.getItem('cached_jobwork_data');
-        if (cachedJob) {
-          try { jobData = JSON.parse(cachedJob); } catch (e) {}
-        }
-        if (!jobData || jobData.length === 0) {
-          const res = await fetchLiveJobWorkRecords(DEFAULT_SHEET3_JOBWORK_URL);
-          jobData = res.data;
-        }
+        const [purRes, jobRes] = await Promise.allSettled([
+          fetchLivePurchaseRecords(DEFAULT_PURCHASE_SHEET_URL),
+          fetchLiveJobWorkRecords(DEFAULT_SHEET3_JOBWORK_URL)
+        ]);
 
         if (isMounted) {
-          setPurchaseRecords(purData || []);
-          setJobWorkRecords(jobData || []);
+          if (purRes.status === 'fulfilled' && purRes.value.data && purRes.value.data.length > 0) {
+            setPurchaseRecords(purRes.value.data);
+          }
+          if (jobRes.status === 'fulfilled' && jobRes.value.data && jobRes.value.data.length > 0) {
+            setJobWorkRecords(jobRes.value.data);
+          }
         }
       } catch (err) {
         console.warn('Error loading multi-sheet data for Reports:', err);
@@ -115,6 +144,34 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
     return () => { isMounted = false; };
   }, []);
 
+  // Compute dynamic latest date across all 3 sheets for presets
+  const latestDatasetDate = useMemo(() => {
+    let maxIso = '';
+    const checkIso = (iso?: string) => {
+      if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return;
+      const month = Number(iso.slice(5, 7));
+      const day = Number(iso.slice(8, 10));
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && iso > maxIso) {
+        maxIso = iso;
+      }
+    };
+    mainSheetRecords.forEach(r => checkIso(r.isoDate));
+    purchaseRecords.forEach(p => checkIso(p.isoDate));
+    jobWorkRecords.forEach(j => checkIso(j.isoDate));
+    if (maxIso) {
+      const [y, m, d] = maxIso.split('-').map(Number);
+      return new Date(y, m - 1, d);
+    }
+    return new Date();
+  }, [mainSheetRecords, purchaseRecords, jobWorkRecords]);
+
+  const toLocalIso = (dt: Date) => {
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, '0');
+    const d = String(dt.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  };
+
   // Presets helper for Site Wise Report
   const handleApplySitePreset = (preset: 'THIS_MONTH' | 'LAST_30' | 'LAST_90' | 'ALL') => {
     setSiteDatePreset(preset);
@@ -123,17 +180,17 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
       setSiteEndDate('');
       return;
     }
-    const today = new Date(2026, 4, 31);
-    let start = new Date(today);
+    const anchor = new Date(latestDatasetDate);
+    let start = new Date(anchor);
     if (preset === 'THIS_MONTH') {
-      start = new Date(today.getFullYear(), today.getMonth(), 1);
+      start = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
     } else if (preset === 'LAST_30') {
-      start.setDate(today.getDate() - 30);
+      start.setDate(anchor.getDate() - 30);
     } else if (preset === 'LAST_90') {
-      start.setDate(today.getDate() - 90);
+      start.setDate(anchor.getDate() - 90);
     }
-    setSiteStartDate(start.toISOString().slice(0, 10));
-    setSiteEndDate(today.toISOString().slice(0, 10));
+    setSiteStartDate(toLocalIso(start));
+    setSiteEndDate(toLocalIso(anchor));
   };
 
   // Presets helper for Labour Salary Report
@@ -144,17 +201,17 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
       setEndDate('');
       return;
     }
-    const today = new Date(2026, 4, 31);
-    let start = new Date(today);
+    const anchor = new Date(latestDatasetDate);
+    let start = new Date(anchor);
     if (preset === 'THIS_MONTH') {
-      start = new Date(today.getFullYear(), today.getMonth(), 1);
+      start = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
     } else if (preset === 'LAST_30') {
-      start.setDate(today.getDate() - 30);
+      start.setDate(anchor.getDate() - 30);
     } else if (preset === 'LAST_90') {
-      start.setDate(today.getDate() - 90);
+      start.setDate(anchor.getDate() - 90);
     }
-    setStartDate(start.toISOString().slice(0, 10));
-    setEndDate(today.toISOString().slice(0, 10));
+    setStartDate(toLocalIso(start));
+    setEndDate(toLocalIso(anchor));
   };
 
   // =========================================================
@@ -314,7 +371,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
   // Filtered Site Wise Data (by selectedSite dropdown & siteSearch text)
   const filteredSiteWiseData = useMemo(() => {
     return siteWiseCombinedData.filter(s => {
-      if (selectedSite !== 'ALL' && s.siteName !== selectedSite) return false;
+      if (selectedSite !== 'ALL' && s.siteName.trim().toUpperCase() !== selectedSite.trim().toUpperCase()) return false;
       if (siteSearch.trim()) {
         const q = siteSearch.toLowerCase();
         if (!s.siteName.toLowerCase().includes(q)) return false;
@@ -326,22 +383,32 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
   // Site Level Overall Totals
   const siteTotals = useMemo(() => {
     return filteredSiteWiseData.reduce((acc, curr) => {
+      acc.totalTrees += curr.tappingTrees;
       acc.totalLatex += curr.tappingLatexKg;
+      acc.totalScrap += curr.tappingScrapKg;
       acc.totalTapperSalary += curr.tapperSalaryExpense;
       acc.totalPurchaseBarrels += curr.purchaseBarrels;
       acc.totalPurchaseWetWeight += curr.purchaseWetWeight;
       acc.totalPurchaseDryWeight += curr.purchaseDryWeight;
       acc.totalPurchases += curr.purchaseAmount;
+      acc.totalJobWorkUnits += curr.jobWorkUnits;
+      acc.totalJobWorkLaborCost += curr.jobWorkLaborCost;
+      acc.totalJobWorkMaterialCost += curr.jobWorkMaterialCost;
       acc.totalJobWorks += curr.jobWorkTotalAmount;
       acc.totalExpenses += curr.totalExpenses;
       return acc;
     }, {
+      totalTrees: 0,
       totalLatex: 0,
+      totalScrap: 0,
       totalTapperSalary: 0,
       totalPurchaseBarrels: 0,
       totalPurchaseWetWeight: 0,
       totalPurchaseDryWeight: 0,
       totalPurchases: 0,
+      totalJobWorkUnits: 0,
+      totalJobWorkLaborCost: 0,
+      totalJobWorkMaterialCost: 0,
       totalJobWorks: 0,
       totalExpenses: 0
     });
@@ -354,7 +421,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
   // Itemized Detailed Records for Sheet 1 (Tapping), Sheet 2 (Purchases), Sheet 3 (Job Works)
   const detailedSheet1ForSite = useMemo(() => {
     return siteFilteredSheet1.filter(r => {
-      if (selectedSite !== 'ALL' && (r.siteBlock || '').trim() !== selectedSite) return false;
+      if (selectedSite !== 'ALL' && (r.siteBlock || '').trim().toUpperCase() !== selectedSite.trim().toUpperCase()) return false;
       if (siteSearch.trim()) {
         const q = siteSearch.toLowerCase();
         if (!(r.siteBlock || '').toLowerCase().includes(q) && !(r.tapper || '').toLowerCase().includes(q)) return false;
@@ -365,7 +432,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
 
   const detailedSheet2ForSite = useMemo(() => {
     return siteFilteredSheet2.filter(p => {
-      if (selectedSite !== 'ALL' && (p.site || '').trim() !== selectedSite) return false;
+      if (selectedSite !== 'ALL' && (p.site || '').trim().toUpperCase() !== selectedSite.trim().toUpperCase()) return false;
       if (siteSearch.trim()) {
         const q = siteSearch.toLowerCase();
         if (!(p.site || '').toLowerCase().includes(q)) return false;
@@ -376,7 +443,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
 
   const detailedSheet3ForSite = useMemo(() => {
     return siteFilteredSheet3.filter(j => {
-      if (selectedSite !== 'ALL' && (j.site || '').trim() !== selectedSite) return false;
+      if (selectedSite !== 'ALL' && (j.site || '').trim().toUpperCase() !== selectedSite.trim().toUpperCase()) return false;
       if (siteSearch.trim()) {
         const q = siteSearch.toLowerCase();
         if (!(j.site || '').toLowerCase().includes(q) && !(j.worker || '').toLowerCase().includes(q) && !(j.jobType || '').toLowerCase().includes(q)) return false;
@@ -568,7 +635,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
 
   // Print Site Consolidated Report Handler
   const handlePrintSiteReport = () => {
-    printReportElement('site-consolidated-report-container', `Site_Consolidated_Financial_Statement_${selectedSite}_${siteStartDate || 'Start'}_to_${siteEndDate || 'End'}`);
+    printReportElement('site-consolidated-report-container', `Site_Consolidated_Financial_Statement_${selectedSite}_${siteStartDate || 'Start'}_to_${siteEndDate || 'End'}`, 'landscape');
   };
 
   // Print Labour Salary Report Handler
@@ -851,47 +918,49 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
           {/* Site Wise Detailed Master Table Container for Print */}
           <div id="site-consolidated-report-container" className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden p-5 space-y-6">
             
-            {/* Printed Header & Controls Filter Info Banner */}
-            <div className="bg-slate-900 text-white p-5 rounded-xl space-y-3">
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-slate-700 pb-3">
+            {/* Printed Header & Controls Filter Info Banner - Simple Format */}
+            <div className="bg-slate-50 border border-slate-300 p-5 rounded-xl space-y-3 text-slate-800 shadow-sm">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-300 pb-3">
                 <div>
-                  <div className="text-[10px] font-black tracking-widest text-blue-400 uppercase">G & G RUBBERS ESTATE</div>
-                  <h2 className="text-base sm:text-lg font-black text-white tracking-tight">SITE-WISE CONSOLIDATED FINANCIAL & OPERATIONAL STATEMENT</h2>
+                  <div className="text-[11px] font-black tracking-widest text-slate-600 uppercase">G & G RUBBERS ESTATE</div>
+                  <h2 className="text-base sm:text-lg font-black text-slate-900 tracking-tight uppercase">
+                    SITE-WISE CONSOLIDATED FINANCIAL & OPERATIONAL STATEMENT
+                  </h2>
                 </div>
-                <div className="text-left md:text-right text-xs text-slate-300">
-                  <p className="font-semibold text-slate-200">Generated: {new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })} at {new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}</p>
-                  <p className="text-[11px] text-slate-400">Official Consolidated A4 Statement</p>
+                <div className="text-left md:text-right text-xs text-slate-600">
+                  <p className="font-bold text-slate-800">Generated: {new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })} at {new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}</p>
+                  <p className="text-[11px] text-slate-500 font-medium">Official Consolidated A4 Statement</p>
                 </div>
               </div>
 
               {/* Filter Controls & Date Range Metadata Grid */}
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs bg-slate-800/80 p-3 rounded-lg border border-slate-700">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs bg-white p-3 rounded-lg border border-slate-200 shadow-inner">
                 <div>
-                  <p className="text-[10px] uppercase font-bold text-slate-400">Selected Site Filter</p>
-                  <p className="font-extrabold text-blue-300 text-sm">{selectedSite === 'ALL' ? 'ALL SITES (Consolidated)' : selectedSite}</p>
+                  <p className="text-[10px] uppercase font-bold text-slate-500">Selected Site Filter</p>
+                  <p className="font-extrabold text-blue-700 text-sm">{selectedSite === 'ALL' ? 'ALL SITES (Consolidated)' : selectedSite}</p>
                 </div>
                 <div>
-                  <p className="text-[10px] uppercase font-bold text-slate-400">Date Range Period</p>
-                  <p className="font-bold text-emerald-300">{siteStartDate || 'Start'} to {siteEndDate || 'End'}</p>
+                  <p className="text-[10px] uppercase font-bold text-slate-500">Date Range Period</p>
+                  <p className="font-bold text-emerald-700">{siteStartDate || 'Start'} to {siteEndDate || 'End'}</p>
                 </div>
                 <div>
-                  <p className="text-[10px] uppercase font-bold text-slate-400">Filter Preset / Search</p>
-                  <p className="font-semibold text-slate-200">
+                  <p className="text-[10px] uppercase font-bold text-slate-500">Filter Preset / Search</p>
+                  <p className="font-semibold text-slate-800">
                     {siteDatePreset === 'THIS_MONTH' ? 'This Month' : siteDatePreset === 'LAST_30' ? 'Last 30 Days' : siteDatePreset === 'LAST_90' ? 'Last 90 Days' : siteDatePreset === 'ALL' ? 'All Time' : 'Custom Dates'}
                     {siteSearch ? ` | "${siteSearch}"` : ''}
                   </p>
                 </div>
                 <div>
-                  <p className="text-[10px] uppercase font-bold text-slate-400">Total Sites Included</p>
-                  <p className="font-bold text-amber-300">{filteredSiteWiseData.length} Site(s)</p>
+                  <p className="text-[10px] uppercase font-bold text-slate-500">Total Sites Evaluated</p>
+                  <p className="font-bold text-slate-900">{filteredSiteWiseData.length} Site(s)</p>
                 </div>
               </div>
 
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 text-[11px] text-slate-400">
-                <p className="italic">* Formula: Total Site Expenses = Tapper Total Salary (Salary + Incentive) + Sheet 3 Job Work Expenses.</p>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 text-[11px] text-slate-600">
+                <p className="italic font-medium">* Formula: Total Site Expenses = Tapper Total Salary (Salary + Incentive) + Sheet 3 Job Work Expenses.</p>
                 <button
                   onClick={handlePrintSiteReport}
-                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md transition-colors no-print self-start sm:self-auto shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm transition-colors no-print self-start sm:self-auto shrink-0"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print Full Statement</span>
@@ -899,7 +968,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
               </div>
             </div>
 
-            {/* Consolidated Site Financial Master Table */}
+            {/* Consolidated Site Financial Master Table - All Data Included */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <h4 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
@@ -907,27 +976,40 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
                   Master Consolidated Site Financial Summary
                 </h4>
                 <span className="text-xs font-medium text-slate-500">
-                  {filteredSiteWiseData.length} site(s) evaluated
+                  {filteredSiteWiseData.length} site(s) evaluated across Sheet 1, Sheet 2 & Sheet 3
                 </span>
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs text-slate-600">
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-left text-xs text-slate-700 border-collapse">
                   <thead className="bg-slate-800 text-white font-bold uppercase text-[10px] tracking-wider">
                     <tr>
-                      <th className="py-3 px-3">Site Name</th>
-                      <th className="py-3 px-3 text-right">Sheet 1 Latex (Kg)</th>
-                      <th className="py-3 px-3 text-right text-blue-200 bg-blue-900/60">
-                        Tapper Total Salary<br/>
+                      <th className="py-3 px-2.5 border-r border-slate-700">Site Name</th>
+                      
+                      {/* Sheet 1 Operational Data */}
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-blue-200">Sheet 1 Trees</th>
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-blue-200">Sheet 1 Latex (Kg)</th>
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-blue-200">Sheet 1 Scrap (Kg)</th>
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-blue-200 bg-blue-900/60">
+                        Tapper Salary (₹)<br/>
                         <span className="text-[9px] font-normal normal-case text-blue-300">(Salary + Incentive)</span>
                       </th>
-                      <th className="py-3 px-3 text-right text-purple-200">Sheet 2 Barrels</th>
-                      <th className="py-3 px-3 text-right text-purple-200">Sheet 2 Wet Weight (Kg)</th>
-                      <th className="py-3 px-3 text-right text-purple-200">Sheet 2 DRC (%)</th>
-                      <th className="py-3 px-3 text-right text-purple-200">Sheet 2 Dry Weight (Kg)</th>
-                      <th className="py-3 px-3 text-right text-rose-200">Sheet 2 Purchases (₹)</th>
-                      <th className="py-3 px-3 text-right text-amber-200">Sheet 3 Job Works (₹)</th>
-                      <th className="py-3 px-3 text-right bg-emerald-900 text-emerald-100 font-extrabold border-l border-emerald-700">
+
+                      {/* Sheet 2 Material & Purchase Data */}
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-purple-200">Sheet 2 Barrels</th>
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-purple-200">Wet Wt (Kg)</th>
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-purple-200">DRC (%)</th>
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-purple-200">Dry Wt (Kg)</th>
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-rose-200 bg-rose-950/60">Sheet 2 Purchases (₹)</th>
+
+                      {/* Sheet 3 Job Work Data */}
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-amber-200">Job Units</th>
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-amber-200">Labor Cost (₹)</th>
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-amber-200">Material Cost (₹)</th>
+                      <th className="py-3 px-2.5 text-right border-r border-slate-700 text-amber-200 bg-amber-950/60">Sheet 3 Job Works (₹)</th>
+
+                      {/* Total Net Expenses */}
+                      <th className="py-3 px-2.5 text-right bg-emerald-900 text-emerald-100 font-extrabold">
                         Total Site Expenses (₹)<br/>
                         <span className="text-[9px] font-normal normal-case text-emerald-200">(Salary + Job Work)</span>
                       </th>
@@ -936,52 +1018,70 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ mainSheetRecords }) =>
                   <tbody className="divide-y divide-slate-100">
                     {filteredSiteWiseData.length === 0 ? (
                       <tr>
-                        <td colSpan={10} className="py-8 text-center text-slate-400 font-medium">
+                        <td colSpan={15} className="py-8 text-center text-slate-400 font-medium">
                           No site records match the selected site filter or date range.
                         </td>
                       </tr>
                     ) : (
                       filteredSiteWiseData.map((s, idx) => (
                         <tr key={idx} className="hover:bg-blue-50/40 transition-colors">
-                          <td className="py-3 px-3 font-bold text-slate-900 whitespace-nowrap flex items-center gap-2">
+                          <td className="py-2.5 px-2.5 font-bold text-slate-900 whitespace-nowrap border-r border-slate-100 flex items-center gap-1.5">
                             <Building2 className="w-3.5 h-3.5 text-slate-400" />
                             {s.siteName}
                           </td>
-                          <td className="py-3 px-3 text-right font-medium">{formatKg(s.tappingLatexKg)}</td>
-                          <td className="py-3 px-3 text-right font-semibold text-blue-900 bg-blue-50/50">{formatCurrency(s.tapperSalaryExpense)}</td>
-                          <td className="py-3 px-3 text-right font-medium text-purple-900 whitespace-nowrap">
+
+                          {/* Sheet 1 */}
+                          <td className="py-2.5 px-2.5 text-right font-medium text-slate-700 border-r border-slate-100">{s.tappingTrees > 0 ? formatNumber(s.tappingTrees) : '-'}</td>
+                          <td className="py-2.5 px-2.5 text-right font-semibold text-slate-900 border-r border-slate-100">{s.tappingLatexKg > 0 ? formatKg(s.tappingLatexKg) : '-'}</td>
+                          <td className="py-2.5 px-2.5 text-right font-medium text-slate-600 border-r border-slate-100">{s.tappingScrapKg > 0 ? formatKg(s.tappingScrapKg) : '-'}</td>
+                          <td className="py-2.5 px-2.5 text-right font-bold text-blue-900 bg-blue-50/40 border-r border-slate-100">{formatCurrency(s.tapperSalaryExpense)}</td>
+
+                          {/* Sheet 2 */}
+                          <td className="py-2.5 px-2.5 text-right font-medium text-purple-900 border-r border-slate-100 whitespace-nowrap">
                             {s.purchaseBarrels > 0 ? `${s.purchaseBarrels} Bbls` : '-'}
                           </td>
-                          <td className="py-3 px-3 text-right font-medium text-purple-900 whitespace-nowrap">
+                          <td className="py-2.5 px-2.5 text-right font-medium text-purple-900 border-r border-slate-100 whitespace-nowrap">
                             {s.purchaseWetWeight > 0 ? formatKg(s.purchaseWetWeight) : '-'}
                           </td>
-                          <td className="py-3 px-3 text-right font-medium text-purple-900 whitespace-nowrap">
+                          <td className="py-2.5 px-2.5 text-right font-medium text-purple-900 border-r border-slate-100 whitespace-nowrap">
                             {s.avgDrc > 0 ? `${s.avgDrc.toFixed(1)}%` : '-'}
                           </td>
-                          <td className="py-3 px-3 text-right font-medium text-purple-900 whitespace-nowrap">
+                          <td className="py-2.5 px-2.5 text-right font-medium text-purple-900 border-r border-slate-100 whitespace-nowrap">
                             {s.purchaseDryWeight > 0 ? formatKg(s.purchaseDryWeight) : '-'}
                           </td>
-                          <td className="py-3 px-3 text-right font-semibold text-rose-700">{formatCurrency(s.purchaseAmount)}</td>
-                          <td className="py-3 px-3 text-right font-semibold text-amber-700">{formatCurrency(s.jobWorkTotalAmount)}</td>
-                          <td className="py-3 px-3 text-right font-black text-slate-900 bg-emerald-50 border-l border-emerald-100">{formatCurrency(s.totalExpenses)}</td>
+                          <td className="py-2.5 px-2.5 text-right font-bold text-rose-700 bg-rose-50/30 border-r border-slate-100">{formatCurrency(s.purchaseAmount)}</td>
+
+                          {/* Sheet 3 */}
+                          <td className="py-2.5 px-2.5 text-right font-medium text-amber-900 border-r border-slate-100">{s.jobWorkUnits > 0 ? formatNumber(s.jobWorkUnits) : '-'}</td>
+                          <td className="py-2.5 px-2.5 text-right font-medium text-amber-900 border-r border-slate-100">{s.jobWorkLaborCost > 0 ? formatCurrency(s.jobWorkLaborCost) : '-'}</td>
+                          <td className="py-2.5 px-2.5 text-right font-medium text-amber-900 border-r border-slate-100">{s.jobWorkMaterialCost > 0 ? formatCurrency(s.jobWorkMaterialCost) : '-'}</td>
+                          <td className="py-2.5 px-2.5 text-right font-bold text-amber-900 bg-amber-50/40 border-r border-slate-100">{formatCurrency(s.jobWorkTotalAmount)}</td>
+
+                          {/* Total Site Expenses */}
+                          <td className="py-2.5 px-2.5 text-right font-black text-slate-900 bg-emerald-50/70">{formatCurrency(s.totalExpenses)}</td>
                         </tr>
                       ))
                     )}
                   </tbody>
                   <tfoot className="bg-slate-900 text-white font-bold text-xs border-t-2 border-slate-700">
                     <tr>
-                      <td className="py-3 px-3 uppercase text-slate-300">Total Consolidated Summary:</td>
-                      <td className="py-3 px-3 text-right text-emerald-400">{formatKg(siteTotals.totalLatex)}</td>
-                      <td className="py-3 px-3 text-right text-blue-300">{formatCurrency(siteTotals.totalTapperSalary)}</td>
-                      <td className="py-3 px-3 text-right text-purple-300 whitespace-nowrap">
+                      <td className="py-3 px-2.5 uppercase text-slate-300 border-r border-slate-700">Total Consolidated Summary:</td>
+                      <td className="py-3 px-2.5 text-right text-blue-300 border-r border-slate-700">{siteTotals.totalTrees > 0 ? formatNumber(siteTotals.totalTrees) : '-'}</td>
+                      <td className="py-3 px-2.5 text-right text-emerald-400 border-r border-slate-700">{formatKg(siteTotals.totalLatex)}</td>
+                      <td className="py-3 px-2.5 text-right text-slate-300 border-r border-slate-700">{formatKg(siteTotals.totalScrap)}</td>
+                      <td className="py-3 px-2.5 text-right text-blue-300 border-r border-slate-700 font-black">{formatCurrency(siteTotals.totalTapperSalary)}</td>
+                      <td className="py-3 px-2.5 text-right text-purple-300 border-r border-slate-700 whitespace-nowrap">
                         {siteTotals.totalPurchaseBarrels > 0 ? `${siteTotals.totalPurchaseBarrels} Bbls` : '-'}
                       </td>
-                      <td className="py-3 px-3 text-right text-purple-300">{formatKg(siteTotals.totalPurchaseWetWeight)}</td>
-                      <td className="py-3 px-3 text-right text-purple-300">{overallAvgDrc > 0 ? `${overallAvgDrc.toFixed(1)}%` : '-'}</td>
-                      <td className="py-3 px-3 text-right text-purple-300">{formatKg(siteTotals.totalPurchaseDryWeight)}</td>
-                      <td className="py-3 px-3 text-right text-rose-300">{formatCurrency(siteTotals.totalPurchases)}</td>
-                      <td className="py-3 px-3 text-right text-amber-300">{formatCurrency(siteTotals.totalJobWorks)}</td>
-                      <td className="py-3 px-3 text-right text-emerald-300 font-extrabold text-sm border-l border-slate-700 bg-slate-800">
+                      <td className="py-3 px-3 text-right text-purple-300 border-r border-slate-700">{formatKg(siteTotals.totalPurchaseWetWeight)}</td>
+                      <td className="py-3 px-2.5 text-right text-purple-300 border-r border-slate-700">{overallAvgDrc > 0 ? `${overallAvgDrc.toFixed(1)}%` : '-'}</td>
+                      <td className="py-3 px-2.5 text-right text-purple-300 border-r border-slate-700">{formatKg(siteTotals.totalPurchaseDryWeight)}</td>
+                      <td className="py-3 px-2.5 text-right text-rose-300 border-r border-slate-700 font-black">{formatCurrency(siteTotals.totalPurchases)}</td>
+                      <td className="py-3 px-2.5 text-right text-amber-300 border-r border-slate-700">{siteTotals.totalJobWorkUnits > 0 ? formatNumber(siteTotals.totalJobWorkUnits) : '-'}</td>
+                      <td className="py-3 px-2.5 text-right text-amber-300 border-r border-slate-700">{formatCurrency(siteTotals.totalJobWorkLaborCost)}</td>
+                      <td className="py-3 px-2.5 text-right text-amber-300 border-r border-slate-700">{formatCurrency(siteTotals.totalJobWorkMaterialCost)}</td>
+                      <td className="py-3 px-2.5 text-right text-amber-300 border-r border-slate-700 font-black">{formatCurrency(siteTotals.totalJobWorks)}</td>
+                      <td className="py-3 px-2.5 text-right text-emerald-300 font-black text-sm bg-slate-800">
                         {formatCurrency(siteTotals.totalExpenses)}
                       </td>
                     </tr>

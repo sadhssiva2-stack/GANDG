@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { TapperSummary, TappingRecord } from '../types';
+import { TapperSummary, TappingRecord, AdvanceRecord } from '../types';
 import { formatCurrency, formatKg, formatNumber, formatDDMMYY, calculateTapperSummaries, exportToCSV } from '../utils/dataProcessor';
 import { generateAndDownloadPdf, printReportElement } from '../utils/pdfGenerator';
 import { 
@@ -33,9 +33,21 @@ import {
 interface TapperViewProps {
   tapperSummaries: TapperSummary[];
   allRecords: TappingRecord[];
+  advances?: AdvanceRecord[];
+  globalStartDate?: string;
+  globalEndDate?: string;
 }
 
-export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allRecords }) => {
+const normalizeWorkerKey = (name: string) =>
+  name.trim().replace(/\s+/g, ' ').toUpperCase();
+
+export const TapperView: React.FC<TapperViewProps> = ({
+  tapperSummaries,
+  allRecords,
+  advances = [],
+  globalStartDate = '',
+  globalEndDate = ''
+}) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedTapperName, setSelectedTapperName] = useState<string>('ALL');
   const [viewMode, setViewMode] = useState<'all_table' | 'individual_table' | 'cards_grid'>('all_table');
@@ -69,20 +81,40 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
     return Array.from(set).sort();
   }, [allRecords]);
 
+  const latestMonthBounds = useMemo(() => {
+    const anchor = maxIsoDate && /^\d{4}-\d{2}-\d{2}$/.test(maxIsoDate) ? maxIsoDate : '2026-10-31';
+    const [yStr, mStr] = anchor.split('-');
+    const y = parseInt(yStr, 10);
+    const m = parseInt(mStr, 10);
+    const lastDay = new Date(y, m, 0).getDate();
+    const ym = `${yStr}-${mStr}`;
+    const fullLabel = new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+    const shortMonth = new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'short' });
+    return {
+      monthStart: `${ym}-01`,
+      firstHalfEnd: `${ym}-15`,
+      secondHalfStart: `${ym}-16`,
+      monthEnd: `${ym}-${String(lastDay).padStart(2, '0')}`,
+      lastDay,
+      fullLabel,
+      shortMonth
+    };
+  }, [maxIsoDate]);
+
   // Quick Preset Helper
   const handleDatePreset = (preset: 'ALL' | 'THIS_MONTH' | 'FIRST_HALF' | 'SECOND_HALF') => {
     if (preset === 'ALL') {
       setStartDate('');
       setEndDate('');
     } else if (preset === 'THIS_MONTH') {
-      setStartDate('2026-04-01');
-      setEndDate('2026-04-30');
+      setStartDate(latestMonthBounds.monthStart);
+      setEndDate(latestMonthBounds.monthEnd);
     } else if (preset === 'FIRST_HALF') {
-      setStartDate('2026-04-01');
-      setEndDate('2026-04-15');
+      setStartDate(latestMonthBounds.monthStart);
+      setEndDate(latestMonthBounds.firstHalfEnd);
     } else if (preset === 'SECOND_HALF') {
-      setStartDate('2026-04-16');
-      setEndDate('2026-04-30');
+      setStartDate(latestMonthBounds.secondHalfStart);
+      setEndDate(latestMonthBounds.monthEnd);
     }
   };
 
@@ -135,6 +167,38 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
     ) || null;
   }, [activeTapperSummaries, selectedTapperName]);
 
+  // Aggregate net Advance deduction per tapper within the active date window
+  const advanceByTapper = useMemo(() => {
+    const map = new Map<string, number>();
+    const effStart =
+      startDate && globalStartDate
+        ? startDate > globalStartDate
+          ? startDate
+          : globalStartDate
+        : startDate || globalStartDate;
+    const effEnd =
+      endDate && globalEndDate
+        ? endDate < globalEndDate
+          ? endDate
+          : globalEndDate
+        : endDate || globalEndDate;
+
+    advances.forEach(a => {
+      if (!a.workerName) return;
+      const iso = a.isoDate || '';
+      if (effStart && iso && iso < effStart) return;
+      if (effEnd && iso && iso > effEnd) return;
+      const key = normalizeWorkerKey(a.workerName);
+      const delta = a.type === 'repayment' ? -(a.amount || 0) : (a.amount || 0);
+      map.set(key, (map.get(key) || 0) + delta);
+    });
+    return map;
+  }, [advances, startDate, endDate, globalStartDate, globalEndDate]);
+
+  const getTapperAdvance = (tapperName: string): number => {
+    return advanceByTapper.get(normalizeWorkerKey(tapperName)) || 0;
+  };
+
   // Totals for Individual Tapper View
   const individualTotals = useMemo(() => {
     let trees = 0, latex = 0, scrap = 0, salary = 0, incentive = 0;
@@ -145,6 +209,10 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
       salary += r.salary || 0;
       incentive += r.incentive || 0;
     });
+    const advance =
+      selectedTapperName && selectedTapperName !== 'ALL'
+        ? advanceByTapper.get(normalizeWorkerKey(selectedTapperName)) || 0
+        : 0;
     return {
       shifts: individualTapperRecords.length,
       trees,
@@ -152,14 +220,16 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
       scrap,
       salary,
       incentive,
-      totalPay: salary + incentive,
+      advance,
+      grossPay: salary + incentive,
+      totalPay: salary + incentive - advance,
       totalYield: latex + scrap
     };
-  }, [individualTapperRecords]);
+  }, [individualTapperRecords, selectedTapperName, advanceByTapper]);
 
   // Totals for ALL Tappers Table
   const allTappersTotals = useMemo(() => {
-    let totalShifts = 0, totalTrees = 0, totalLatex = 0, totalScrap = 0, totalSalary = 0, totalIncentive = 0;
+    let totalShifts = 0, totalTrees = 0, totalLatex = 0, totalScrap = 0, totalSalary = 0, totalIncentive = 0, totalAdvance = 0;
     filteredTappers.forEach(t => {
       totalShifts += t.daysWorked;
       totalTrees += t.totalTrees;
@@ -167,8 +237,9 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
       totalScrap += t.totalScrapKg;
       totalSalary += t.totalSalary;
       totalIncentive += t.totalIncentive;
+      totalAdvance += advanceByTapper.get(normalizeWorkerKey(t.tapper)) || 0;
     });
-    const totalPay = totalSalary + totalIncentive;
+    const totalPay = totalSalary + totalIncentive - totalAdvance;
     const totalYield = totalLatex + totalScrap;
     return {
       tapperCount: filteredTappers.length,
@@ -179,6 +250,7 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
       totalYield,
       totalSalary,
       totalIncentive,
+      totalAdvance,
       totalPay,
       // Aliased fields for fallback support
       trees: totalTrees,
@@ -186,9 +258,10 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
       scrap: totalScrap,
       salary: totalSalary,
       incentive: totalIncentive,
+      advance: totalAdvance,
       netPay: totalPay
     };
-  }, [filteredTappers]);
+  }, [filteredTappers, advanceByTapper]);
 
   const toggleCompare = (tapperName: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -222,19 +295,23 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
   // Export All Tappers Summary CSV
   const handleExportAllTappersCSV = () => {
     if (!filteredTappers.length) return;
-    const exportData = filteredTappers.map(t => ({
-      'Tapper Name': t.tapper,
-      'Active Shifts': t.daysWorked,
-      'Assigned Sites': t.sitesWorked.join(' | '),
-      'Trees Tapped': t.totalTrees,
-      'Latex (Kg)': t.totalLatexKg,
-      'Scrap (Kg)': t.totalScrapKg,
-      'Total Yield (Kg)': t.totalLatexKg + t.totalScrapKg,
-      'Avg Latex/Day (Kg)': t.avgLatexPerDay,
-      'Base Salary (INR)': t.totalSalary,
-      'Incentive (INR)': t.totalIncentive,
-      'Net Payout (INR)': t.totalSalary + t.totalIncentive
-    }));
+    const exportData = filteredTappers.map(t => {
+      const adv = getTapperAdvance(t.tapper);
+      return {
+        'Tapper Name': t.tapper,
+        'Active Shifts': t.daysWorked,
+        'Assigned Sites': t.sitesWorked.join(' | '),
+        'Trees Tapped': t.totalTrees,
+        'Latex (Kg)': t.totalLatexKg,
+        'Scrap (Kg)': t.totalScrapKg,
+        'Total Yield (Kg)': t.totalLatexKg + t.totalScrapKg,
+        'Avg Latex/Day (Kg)': t.avgLatexPerDay,
+        'Base Salary (INR)': t.totalSalary,
+        'Incentive (INR)': t.totalIncentive,
+        'Advance (INR)': adv,
+        'Net Payout (INR)': t.totalSalary + t.totalIncentive - adv
+      };
+    });
     exportToCSV(exportData, `All_Tappers_Summary_Report`);
   };
 
@@ -451,32 +528,32 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
             <button
               onClick={() => handleDatePreset('THIS_MONTH')}
               className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
-                startDate === '2026-04-01' && endDate === '2026-04-30'
+                startDate === latestMonthBounds.monthStart && endDate === latestMonthBounds.monthEnd
                   ? 'bg-blue-600 text-white'
                   : 'bg-slate-950 text-slate-300 hover:bg-slate-800'
               }`}
             >
-              This Month (April 2026)
+              Latest Month ({latestMonthBounds.fullLabel})
             </button>
             <button
               onClick={() => handleDatePreset('FIRST_HALF')}
               className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
-                startDate === '2026-04-01' && endDate === '2026-04-15'
+                startDate === latestMonthBounds.monthStart && endDate === latestMonthBounds.firstHalfEnd
                   ? 'bg-blue-600 text-white'
                   : 'bg-slate-950 text-slate-300 hover:bg-slate-800'
               }`}
             >
-              1st - 15th April
+              1st - 15th {latestMonthBounds.shortMonth}
             </button>
             <button
               onClick={() => handleDatePreset('SECOND_HALF')}
               className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
-                startDate === '2026-04-16' && endDate === '2026-04-30'
+                startDate === latestMonthBounds.secondHalfStart && endDate === latestMonthBounds.monthEnd
                   ? 'bg-blue-600 text-white'
                   : 'bg-slate-950 text-slate-300 hover:bg-slate-800'
               }`}
             >
-              16th - 30th April
+              16th - {latestMonthBounds.lastDay}th {latestMonthBounds.shortMonth}
             </button>
           </div>
 
@@ -558,13 +635,15 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
                     <th className="p-3 text-right border-r border-slate-800">Avg/Day (Kg)</th>
                     <th className="p-3 text-right border-r border-slate-800">Base Salary</th>
                     <th className="p-3 text-right border-r border-slate-800">Incentive</th>
+                    <th className="p-3 text-right border-r border-slate-800">Advance</th>
                     <th className="p-3 text-right">Net Payout</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 text-slate-800">
                   {filteredTappers.map((t, idx) => {
                     const totalYield = t.totalLatexKg + t.totalScrapKg;
-                    const netPay = t.totalSalary + t.totalIncentive;
+                    const tapperAdvance = getTapperAdvance(t.tapper);
+                    const netPay = t.totalSalary + t.totalIncentive - tapperAdvance;
                     return (
                       <tr 
                         key={t.tapper}
@@ -590,11 +669,18 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
                         <td className="p-2.5 text-right font-semibold text-amber-700 border-r border-slate-200">{formatNumber(t.totalScrapKg, 1)} kg</td>
                         <td className="p-2.5 text-right font-black text-slate-900 border-r border-slate-200">{formatNumber(totalYield, 1)} kg</td>
                         <td className="p-2.5 text-right font-bold text-blue-600 border-r border-slate-200">{t.avgLatexPerDay} kg</td>
-                        <td className="p-2.5 text-right font-medium border-r border-slate-200">₹{formatNumber(t.totalSalary)}</td>
-                        <td className="p-2.5 text-right font-bold text-blue-700 border-r border-slate-200">
+                        <td className="p-2.5 text-right font-medium border-r border-slate-200 tabular-nums">₹{formatNumber(t.totalSalary)}</td>
+                        <td className="p-2.5 text-right font-bold text-blue-700 border-r border-slate-200 tabular-nums">
                           {t.totalIncentive > 0 ? `₹${formatNumber(t.totalIncentive)}` : '-'}
                         </td>
-                        <td className="p-2.5 text-right font-black text-emerald-900 text-xs bg-emerald-50/30">
+                        <td className={`p-2.5 text-right font-bold border-r border-slate-200 tabular-nums ${
+                          tapperAdvance > 0 ? 'text-amber-700' : tapperAdvance < 0 ? 'text-emerald-700' : 'text-slate-400'
+                        }`}>
+                          {tapperAdvance !== 0
+                            ? `${tapperAdvance < 0 ? '-' : ''}₹${formatNumber(Math.abs(tapperAdvance))}`
+                            : '-'}
+                        </td>
+                        <td className="p-2.5 text-right font-black text-emerald-900 text-xs bg-emerald-50/30 tabular-nums">
                           ₹{formatNumber(netPay)}
                         </td>
                       </tr>
@@ -612,9 +698,10 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
                     <td className="p-3 text-right text-amber-400">{formatNumber(allTappersTotals.totalScrap, 1)} kg</td>
                     <td className="p-3 text-right text-white font-black">{formatNumber(allTappersTotals.totalYield, 1)} kg</td>
                     <td className="p-3 text-right text-blue-300">-</td>
-                    <td className="p-3 text-right">₹{formatNumber(allTappersTotals.totalSalary)}</td>
-                    <td className="p-3 text-right text-blue-300">₹{formatNumber(allTappersTotals.totalIncentive)}</td>
-                    <td className="p-3 text-right text-green-300 text-sm font-black">
+                    <td className="p-3 text-right tabular-nums">₹{formatNumber(allTappersTotals.totalSalary)}</td>
+                    <td className="p-3 text-right text-blue-300 tabular-nums">₹{formatNumber(allTappersTotals.totalIncentive)}</td>
+                    <td className="p-3 text-right text-amber-300 tabular-nums">₹{formatNumber(allTappersTotals.totalAdvance)}</td>
+                    <td className="p-3 text-right text-green-300 text-sm font-black tabular-nums">
                       ₹{formatNumber(allTappersTotals.totalPay)}
                     </td>
                   </tr>
@@ -690,7 +777,7 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
 
             {/* Individual Tapper KPI Summary Bar */}
             {selectedTapperName !== 'ALL' && (
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-1">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
                 <div className="bg-slate-50 p-3 rounded-lg border border-slate-200">
                   <span className="text-[10px] font-bold text-slate-500 block uppercase">Shifts Worked</span>
                   <span className="text-sm font-black text-slate-900">{individualTotals.shifts} Days</span>
@@ -708,12 +795,20 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
                   <span className="text-sm font-black text-amber-700">{formatNumber(individualTotals.scrap, 1)} kg</span>
                 </div>
                 <div className="bg-slate-50 p-3 rounded-lg border border-slate-200">
+                  <span className="text-[10px] font-bold text-slate-500 block uppercase">Basic Salary</span>
+                  <span className="text-sm font-black text-slate-900 tabular-nums">₹{formatNumber(individualTotals.salary)}</span>
+                </div>
+                <div className="bg-slate-50 p-3 rounded-lg border border-slate-200">
                   <span className="text-[10px] font-bold text-slate-500 block uppercase">Incentive</span>
-                  <span className="text-sm font-black text-blue-600">₹{formatNumber(individualTotals.incentive)}</span>
+                  <span className="text-sm font-black text-blue-600 tabular-nums">₹{formatNumber(individualTotals.incentive)}</span>
+                </div>
+                <div className="bg-amber-50 p-3 rounded-lg border border-amber-200">
+                  <span className="text-[10px] font-bold text-amber-800 block uppercase">Advance</span>
+                  <span className="text-sm font-black text-amber-900 tabular-nums">₹{formatNumber(individualTotals.advance)}</span>
                 </div>
                 <div className="bg-blue-50 p-3 rounded-lg border border-blue-200">
                   <span className="text-[10px] font-bold text-blue-700 block uppercase">Net Payout</span>
-                  <span className="text-sm font-black text-blue-900">₹{formatNumber(individualTotals.totalPay)}</span>
+                  <span className="text-sm font-black text-blue-900 tabular-nums">₹{formatNumber(individualTotals.totalPay)}</span>
                 </div>
               </div>
             )}
@@ -794,19 +889,31 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
                     })}
                   </tbody>
                   <tfoot>
-                    <tr className="bg-slate-900 text-white font-extrabold text-xs border-t-2 border-slate-900">
+                    <tr className="bg-slate-800 text-white font-bold text-xs border-t-2 border-slate-900">
                       <td colSpan={3} className="p-2.5 text-right uppercase tracking-wider">
-                        TAPPER TOTAL ({individualTotals.shifts} SHIFTS):
+                        SHIFT GROSS TOTAL ({individualTotals.shifts} SHIFTS):
                       </td>
                       <td className="p-2.5 text-right">{formatNumber(individualTotals.trees)}</td>
                       <td className="p-2.5 text-right text-emerald-400">{formatNumber(individualTotals.latex, 1)} kg</td>
                       <td className="p-2.5 text-right text-amber-400">{formatNumber(individualTotals.scrap, 1)} kg</td>
-                      <td className="p-2.5 text-right">₹{formatNumber(individualTotals.salary)}</td>
-                      <td className="p-2.5 text-right text-blue-300">₹{formatNumber(individualTotals.incentive)}</td>
-                      <td className="p-2.5 text-right text-green-300 text-sm font-black">
-                        ₹{formatNumber(individualTotals.totalPay)}
+                      <td className="p-2.5 text-right tabular-nums">₹{formatNumber(individualTotals.salary)}</td>
+                      <td className="p-2.5 text-right text-blue-300 tabular-nums">₹{formatNumber(individualTotals.incentive)}</td>
+                      <td className="p-2.5 text-right text-slate-200 tabular-nums">
+                        ₹{formatNumber(individualTotals.grossPay)}
                       </td>
                       <td className="p-2.5"></td>
+                    </tr>
+                    <tr className="bg-slate-900 text-white font-extrabold text-xs border-t border-slate-700">
+                      <td colSpan={6} className="p-2.5 text-right uppercase tracking-wider text-amber-300">
+                        LESS ADVANCE DEDUCTION:
+                      </td>
+                      <td colSpan={2} className="p-2.5 text-right text-amber-300 tabular-nums">
+                        -₹{formatNumber(individualTotals.advance)}
+                      </td>
+                      <td className="p-2.5 text-right text-green-300 text-sm font-black tabular-nums">
+                        ₹{formatNumber(individualTotals.totalPay)}
+                      </td>
+                      <td className="p-2.5 text-[10px] text-slate-400 font-semibold uppercase">Net Payout</td>
                     </tr>
                   </tfoot>
                 </table>
@@ -917,9 +1024,19 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
                     </div>
 
                     {/* Earnings info */}
-                    <div className="flex items-center justify-between text-xs text-slate-500 font-medium">
-                      <span>Total Net Earnings:</span>
-                      <span className="font-extrabold text-blue-700">{formatCurrency(tapper.totalSalary + tapper.totalIncentive)}</span>
+                    <div className="space-y-1 text-xs text-slate-500 font-medium">
+                      {getTapperAdvance(tapper.tapper) !== 0 && (
+                        <div className="flex items-center justify-between text-[11px] text-amber-700">
+                          <span>Advance Deducted:</span>
+                          <span className="font-bold tabular-nums">-{formatCurrency(getTapperAdvance(tapper.tapper))}</span>
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between">
+                        <span>Net Payout:</span>
+                        <span className="font-extrabold text-blue-700 tabular-nums">
+                          {formatCurrency(tapper.totalSalary + tapper.totalIncentive - getTapperAdvance(tapper.tapper))}
+                        </span>
+                      </div>
                     </div>
                   </div>
 
@@ -995,10 +1112,26 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
                     ))}
                   </tr>
                   <tr>
-                    <td className="p-3.5 font-bold text-slate-600">Total Earnings</td>
+                    <td className="p-3.5 font-bold text-slate-600">Basic Salary + Incentive</td>
                     {compareSummaries.map(t => (
-                      <td key={t.tapper} className="p-3.5 text-center font-bold text-blue-600">
+                      <td key={t.tapper} className="p-3.5 text-center font-semibold text-slate-800 tabular-nums">
                         {formatCurrency(t.totalSalary + t.totalIncentive)}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td className="p-3.5 font-bold text-slate-600">Advance Deducted</td>
+                    {compareSummaries.map(t => (
+                      <td key={t.tapper} className="p-3.5 text-center font-bold text-amber-700 tabular-nums">
+                        {formatCurrency(getTapperAdvance(t.tapper))}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td className="p-3.5 font-bold text-slate-600">Net Payout</td>
+                    {compareSummaries.map(t => (
+                      <td key={t.tapper} className="p-3.5 text-center font-bold text-blue-600 tabular-nums">
+                        {formatCurrency(t.totalSalary + t.totalIncentive - getTapperAdvance(t.tapper))}
                       </td>
                     ))}
                   </tr>
@@ -1077,12 +1210,14 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
                 <th className="p-2 text-right border-r border-slate-800">Scrap (Kg)</th>
                 <th className="p-2 text-right border-r border-slate-800">Base Salary</th>
                 <th className="p-2 text-right border-r border-slate-800">Incentive</th>
+                <th className="p-2 text-right border-r border-slate-800">Advance</th>
                 <th className="p-2 text-right">Net Payout</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-300 text-slate-800">
               {filteredTappers.map((t, idx) => {
-                const netPay = t.totalSalary + t.totalIncentive;
+                const tapperAdvance = getTapperAdvance(t.tapper);
+                const netPay = t.totalSalary + t.totalIncentive - tapperAdvance;
                 return (
                   <tr key={t.tapper} className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
                     <td className="p-1.5 text-center font-bold text-slate-500 border-r border-slate-200">{idx + 1}</td>
@@ -1094,6 +1229,7 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
                     <td className="p-1.5 text-right font-semibold text-amber-800 border-r border-slate-200">{formatNumber(t.totalScrapKg, 1)} kg</td>
                     <td className="p-1.5 text-right font-medium border-r border-slate-200">₹{formatNumber(t.totalSalary)}</td>
                     <td className="p-1.5 text-right font-bold text-blue-700 border-r border-slate-200">₹{formatNumber(t.totalIncentive)}</td>
+                    <td className="p-1.5 text-right font-bold text-amber-800 border-r border-slate-200">₹{formatNumber(tapperAdvance)}</td>
                     <td className="p-1.5 text-right font-extrabold text-emerald-900">₹{formatNumber(netPay)}</td>
                   </tr>
                 );
@@ -1108,6 +1244,7 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
                 <td className="p-2 text-right text-amber-400">{formatNumber(allTappersTotals.totalScrap, 1)} kg</td>
                 <td className="p-2 text-right">₹{formatNumber(allTappersTotals.totalSalary)}</td>
                 <td className="p-2 text-right text-blue-300">₹{formatNumber(allTappersTotals.totalIncentive)}</td>
+                <td className="p-2 text-right text-amber-300">₹{formatNumber(allTappersTotals.totalAdvance)}</td>
                 <td className="p-2 text-right text-green-300 text-xs">₹{formatNumber(allTappersTotals.totalPay)}</td>
               </tr>
             </tfoot>
@@ -1153,22 +1290,26 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
             </span>
           </div>
 
-          <div className="grid grid-cols-5 gap-2 text-center text-[10px] bg-slate-50 p-2 border border-slate-300 font-semibold">
+          <div className="grid grid-cols-6 gap-2 text-center text-[10px] bg-slate-50 p-2 border border-slate-300 font-semibold">
             <div>
               <span className="text-slate-500 block uppercase">Shifts Worked</span>
               <strong className="text-slate-900 text-xs">{individualTotals.shifts} Days</strong>
-            </div>
-            <div>
-              <span className="text-slate-500 block uppercase">Trees Tapped</span>
-              <strong className="text-slate-900 text-xs">{formatNumber(individualTotals.trees)}</strong>
             </div>
             <div>
               <span className="text-slate-500 block uppercase">Latex Yield</span>
               <strong className="text-emerald-800 text-xs">{formatNumber(individualTotals.latex, 1)} kg</strong>
             </div>
             <div>
-              <span className="text-slate-500 block uppercase">Scrap Yield</span>
-              <strong className="text-amber-800 text-xs">{formatNumber(individualTotals.scrap, 1)} kg</strong>
+              <span className="text-slate-500 block uppercase">Basic Salary</span>
+              <strong className="text-slate-900 text-xs">₹{formatNumber(individualTotals.salary)}</strong>
+            </div>
+            <div>
+              <span className="text-slate-500 block uppercase">Incentive</span>
+              <strong className="text-blue-800 text-xs">₹{formatNumber(individualTotals.incentive)}</strong>
+            </div>
+            <div>
+              <span className="text-slate-500 block uppercase">Advance (-)</span>
+              <strong className="text-amber-800 text-xs">₹{formatNumber(individualTotals.advance)}</strong>
             </div>
             <div>
               <span className="text-slate-500 block uppercase">Net Payout</span>
@@ -1212,15 +1353,21 @@ export const TapperView: React.FC<TapperViewProps> = ({ tapperSummaries, allReco
                 })}
               </tbody>
               <tfoot>
-                <tr className="bg-slate-900 text-white font-extrabold text-[10px]">
-                  <td colSpan={3} className="p-2 text-right uppercase tracking-wider">TAPPER TOTAL:</td>
+                <tr className="bg-slate-800 text-white font-bold text-[10px]">
+                  <td colSpan={3} className="p-2 text-right uppercase tracking-wider">SHIFT GROSS TOTAL:</td>
                   <td className="p-2 text-right">{formatNumber(individualTotals.trees)}</td>
                   <td className="p-2 text-right text-emerald-400">{formatNumber(individualTotals.latex, 1)} kg</td>
                   <td className="p-2 text-right text-amber-400">{formatNumber(individualTotals.scrap, 1)} kg</td>
                   <td className="p-2 text-right">₹{formatNumber(individualTotals.salary)}</td>
                   <td className="p-2 text-right text-blue-300">₹{formatNumber(individualTotals.incentive)}</td>
-                  <td className="p-2 text-right text-green-300 text-xs">₹{formatNumber(individualTotals.totalPay)}</td>
+                  <td className="p-2 text-right text-slate-200">₹{formatNumber(individualTotals.grossPay)}</td>
                   <td className="p-2"></td>
+                </tr>
+                <tr className="bg-slate-900 text-white font-extrabold text-[10px]">
+                  <td colSpan={6} className="p-2 text-right uppercase tracking-wider text-amber-300">LESS ADVANCE DEDUCTION:</td>
+                  <td colSpan={2} className="p-2 text-right text-amber-300">-₹{formatNumber(individualTotals.advance)}</td>
+                  <td className="p-2 text-right text-green-300 text-xs">₹{formatNumber(individualTotals.totalPay)}</td>
+                  <td className="p-2 text-[9px] text-slate-400 uppercase">Net Payout</td>
                 </tr>
               </tfoot>
             </table>

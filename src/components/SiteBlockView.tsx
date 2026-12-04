@@ -45,9 +45,11 @@ export const SiteBlockView: React.FC<SiteBlockViewProps> = ({ siteSummaries, all
     return 0;
   });
 
-  // Get records for selected site
+  // Get records for selected site (newest first)
   const siteRecords = selectedSite
-    ? allRecords.filter(r => r.siteBlock.trim().toLowerCase() === selectedSite.siteBlock.trim().toLowerCase())
+    ? allRecords
+        .filter(r => r.siteBlock.trim().toLowerCase() === selectedSite.siteBlock.trim().toLowerCase())
+        .sort((a, b) => (b.isoDate || '').localeCompare(a.isoDate || ''))
     : [];
 
   return (

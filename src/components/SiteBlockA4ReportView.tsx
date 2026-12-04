@@ -302,20 +302,40 @@ export const SiteBlockA4ReportView: React.FC<SiteBlockA4ReportViewProps> = ({
       }));
   }, [reportRecords]);
 
+  const latestMonthBounds = useMemo(() => {
+    const anchor = maxIsoDate && /^\d{4}-\d{2}-\d{2}$/.test(maxIsoDate) ? maxIsoDate : '2026-10-31';
+    const [yStr, mStr] = anchor.split('-');
+    const y = parseInt(yStr, 10);
+    const m = parseInt(mStr, 10);
+    const lastDay = new Date(y, m, 0).getDate();
+    const ym = `${yStr}-${mStr}`;
+    const fullLabel = new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+    const shortMonth = new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'short' });
+    return {
+      monthStart: `${ym}-01`,
+      firstHalfEnd: `${ym}-15`,
+      secondHalfStart: `${ym}-16`,
+      monthEnd: `${ym}-${String(lastDay).padStart(2, '0')}`,
+      lastDay,
+      fullLabel,
+      shortMonth
+    };
+  }, [maxIsoDate]);
+
   // Quick preset helper
   const handleDatePreset = (preset: 'ALL' | 'THIS_MONTH' | 'FIRST_HALF' | 'SECOND_HALF') => {
     if (preset === 'ALL') {
       setStartDate('');
       setEndDate('');
     } else if (preset === 'THIS_MONTH') {
-      setStartDate('2026-04-01');
-      setEndDate('2026-04-30');
+      setStartDate(latestMonthBounds.monthStart);
+      setEndDate(latestMonthBounds.monthEnd);
     } else if (preset === 'FIRST_HALF') {
-      setStartDate('2026-04-01');
-      setEndDate('2026-04-15');
+      setStartDate(latestMonthBounds.monthStart);
+      setEndDate(latestMonthBounds.firstHalfEnd);
     } else if (preset === 'SECOND_HALF') {
-      setStartDate('2026-04-16');
-      setEndDate('2026-04-30');
+      setStartDate(latestMonthBounds.secondHalfStart);
+      setEndDate(latestMonthBounds.monthEnd);
     }
   };
 
@@ -646,32 +666,32 @@ export const SiteBlockA4ReportView: React.FC<SiteBlockA4ReportViewProps> = ({
             <button
               onClick={() => handleDatePreset('THIS_MONTH')}
               className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
-                startDate === '2026-04-01' && endDate === '2026-04-30'
+                startDate === latestMonthBounds.monthStart && endDate === latestMonthBounds.monthEnd
                   ? 'bg-blue-600 text-white'
                   : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
               }`}
             >
-              April 2026
+              {latestMonthBounds.fullLabel}
             </button>
             <button
               onClick={() => handleDatePreset('FIRST_HALF')}
               className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
-                startDate === '2026-04-01' && endDate === '2026-04-15'
+                startDate === latestMonthBounds.monthStart && endDate === latestMonthBounds.firstHalfEnd
                   ? 'bg-blue-600 text-white'
                   : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
               }`}
             >
-              1st - 15th April
+              1st - 15th {latestMonthBounds.shortMonth}
             </button>
             <button
               onClick={() => handleDatePreset('SECOND_HALF')}
               className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
-                startDate === '2026-04-16' && endDate === '2026-04-30'
+                startDate === latestMonthBounds.secondHalfStart && endDate === latestMonthBounds.monthEnd
                   ? 'bg-blue-600 text-white'
                   : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
               }`}
             >
-              16th - 30th April
+              16th - {latestMonthBounds.lastDay}th {latestMonthBounds.shortMonth}
             </button>
           </div>
 

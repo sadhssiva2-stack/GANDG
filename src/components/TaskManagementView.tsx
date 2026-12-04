@@ -1,0 +1,4450 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  DataEntryStore,
+  JobWorkRecord,
+  MasterEntityRecord,
+  MaterialItem,
+  MaterialPurchaseRecord,
+  MaterialPurchaseStatus,
+  StaffMemberRecord,
+  TappingRecord,
+  TaskItem,
+  TaskPriority,
+  TaskStatus
+} from '../types';
+import { formatIsoToDisplayDashDate, normalizeMasterDirectory } from '../utils/dataEntryStore';
+import { exportToCSV, formatCurrency, formatDDMMYY, formatNumber } from '../utils/dataProcessor';
+import {
+  fetchLiveJobSheetCatalog,
+  fetchLiveJobWorkPageRecords,
+  fetchLiveMaterialRecords,
+  fetchLiveOfficeStaffRecords,
+  fetchLiveSiteRecords,
+  fetchLiveSupervisorRecords,
+  fetchLiveTapperRecords,
+  fetchLiveTaskManagementRecords
+} from '../utils/csvParser';
+import {
+  clearCachedAccessToken,
+  getGoogleAccessToken,
+  googleSignIn,
+  initGoogleAuth
+} from '../utils/googleAuth';
+import { syncWithAppsScript, markAppsScriptSyncedIds } from '../utils/appsScriptSync';
+import {
+  appendJobTypeToJobSheet,
+  readJobSheetCatalog,
+  syncJobCatalogToGoogleSheet
+} from '../utils/jobSheetApi';
+import {
+  appendJobWorkToJobWorkSheet,
+  deleteJobWorkFromJobWorkSheet,
+  readJobWorksFromJobWorkSheet,
+  syncJobWorksToJobWorkSheet,
+  updateJobWorkInJobWorkSheet
+} from '../utils/jobWorkSheetApi';
+import {
+  appendMaterialToMaterialsSheet,
+  readMaterialsFromGoogleSheet,
+  syncMaterialsToGoogleSheet
+} from '../utils/materialsSheetApi';
+import { readOfficeStaffFromGoogleSheet } from '../utils/officeSheetApi';
+import { readSitesFromGoogleSheet } from '../utils/siteSheetApi';
+import { readSupervisorsFromGoogleSheet } from '../utils/supervisorSheetApi';
+import { readTappersFromGoogleSheet } from '../utils/tapperSheetApi';
+import {
+  appendTaskToGoogleSheet,
+  deleteTaskFromGoogleSheet,
+  readTasksFromGoogleSheet,
+  syncTasksToGoogleSheet,
+  updateTaskInGoogleSheet
+} from '../utils/taskManagementSheetApi';
+import {
+  AlertTriangle,
+  Briefcase,
+  CheckCircle2,
+  ClipboardList,
+  Clock,
+  Download,
+  Edit3,
+  FileSpreadsheet,
+  MessageSquare,
+  Minus,
+  Package,
+  Plus,
+  RefreshCw,
+  Search,
+  ShoppingCart,
+  Trash2,
+  X
+} from 'lucide-react';
+
+interface TaskManagementViewProps {
+  store: DataEntryStore;
+  onUpdateStore: (nextStore: DataEntryStore, options?: { skipAutoSync?: boolean }) => Promise<void> | void;
+  sheet1Records: TappingRecord[];
+  sheet3Records: JobWorkRecord[];
+  spreadsheetId: string;
+}
+
+type TaskMgmtSubTab = 'create_task' | 'create_job_work' | 'materials' | 'purchase';
+
+const MATERIAL_CATEGORIES = [
+  'Chemicals & Acid',
+  'Fertilizer',
+  'Rainguard Supplies',
+  'Tapping Tools',
+  'Fuel & Maintenance',
+  'Other'
+];
+
+const MATERIAL_UNITS = ['Kg', 'Litre', 'Pcs', 'Roll', 'Bag', 'Box', 'Set'];
+const WORK_UNITS = ['Trees', 'Acres', 'Hours', 'Pits', 'Bags', 'Kg'];
+
+function getTodayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
+  store,
+  onUpdateStore,
+  sheet1Records,
+  sheet3Records: _sheet3Records,
+  spreadsheetId
+}) => {
+  const [activeSubTab, setActiveSubTab] = useState<TaskMgmtSubTab>('create_task');
+  const [accessToken, setAccessToken] = useState<string | null>(() => getGoogleAccessToken());
+  const [googleSites, setGoogleSites] = useState<MasterEntityRecord[]>([]);
+  const [googleTappers, setGoogleTappers] = useState<MasterEntityRecord[]>([]);
+  const [googleOfficeStaff, setGoogleOfficeStaff] = useState<StaffMemberRecord[]>([]);
+  const [googleSupervisors, setGoogleSupervisors] = useState<MasterEntityRecord[]>([]);
+  const [googleTasks, setGoogleTasks] = useState<TaskItem[]>([]);
+  const [googleJobTypes, setGoogleJobTypes] = useState<string[]>([]);
+  const [googleMaterials, setGoogleMaterials] = useState<MaterialItem[]>([]);
+  const [googleJobWorks, setGoogleJobWorks] = useState<JobWorkRecord[]>([]);
+  const [deletedTaskIds, setDeletedTaskIds] = useState<Set<string>>(() => new Set());
+  const [deletedJobWorkIds, setDeletedJobWorkIds] = useState<Set<string>>(() => new Set());
+  const [isLoadingMasters, setIsLoadingMasters] = useState<boolean>(false);
+  const [isSavingTask, setIsSavingTask] = useState<boolean>(false);
+  const [isSavingJobWork, setIsSavingJobWork] = useState<boolean>(false);
+  const [isSavingJobType, setIsSavingJobType] = useState<boolean>(false);
+  const [isSavingJobMaterial, setIsSavingJobMaterial] = useState<boolean>(false);
+  const [confirmDeleteJobWork, setConfirmDeleteJobWork] = useState<JobWorkRecord | null>(null);
+  const [isSyncingTasks, setIsSyncingTasks] = useState<boolean>(false);
+  const [banner, setBanner] = useState<{ tone: 'success' | 'warn' | 'error'; text: string } | null>(null);
+
+  const targetSheetUrl = useMemo(
+    () => (spreadsheetId ? `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit` : undefined),
+    [spreadsheetId]
+  );
+
+  useEffect(() => {
+    const unsubscribe = initGoogleAuth(
+      (_user, token) => setAccessToken(token),
+      () => setAccessToken(null)
+    );
+    return () => unsubscribe();
+  }, []);
+
+  const refreshMasterLists = async (tokenOverride?: string | null) => {
+    const token = tokenOverride !== undefined ? tokenOverride : accessToken;
+    setIsLoadingMasters(true);
+    try {
+      const loadOfficeStaff = async (): Promise<StaffMemberRecord[]> => {
+        if (token) {
+          try {
+            return await readOfficeStaffFromGoogleSheet(token, spreadsheetId);
+          } catch {
+            const fallback = await fetchLiveOfficeStaffRecords(targetSheetUrl);
+            return fallback.data || [];
+          }
+        }
+        const res = await fetchLiveOfficeStaffRecords(targetSheetUrl);
+        return res.data || [];
+      };
+
+      const loadTasks = async (): Promise<TaskItem[]> => {
+        if (token) {
+          try {
+            return await readTasksFromGoogleSheet(token, spreadsheetId);
+          } catch {
+            const fallback = await fetchLiveTaskManagementRecords(targetSheetUrl);
+            return fallback.data || [];
+          }
+        }
+        const res = await fetchLiveTaskManagementRecords(targetSheetUrl);
+        return res.data || [];
+      };
+
+      const loadJobCatalog = async (): Promise<{ jobTypes: string[]; materials: MaterialItem[] }> => {
+        if (token) {
+          try {
+            return await readJobSheetCatalog(token, spreadsheetId);
+          } catch {
+            const fallback = await fetchLiveJobSheetCatalog(targetSheetUrl);
+            return fallback.data;
+          }
+        }
+        const res = await fetchLiveJobSheetCatalog(targetSheetUrl);
+        return res.data;
+      };
+
+      const loadMaterialsPage = async (): Promise<MaterialItem[]> => {
+        if (token) {
+          try {
+            return await readMaterialsFromGoogleSheet(token, spreadsheetId);
+          } catch {
+            const fallback = await fetchLiveMaterialRecords(targetSheetUrl);
+            return fallback.data || [];
+          }
+        }
+        const res = await fetchLiveMaterialRecords(targetSheetUrl);
+        return res.data || [];
+      };
+
+      const loadJobWorkPage = async (): Promise<JobWorkRecord[]> => {
+        if (token) {
+          try {
+            return await readJobWorksFromJobWorkSheet(token, spreadsheetId);
+          } catch {
+            const fallback = await fetchLiveJobWorkPageRecords(targetSheetUrl);
+            return fallback.data || [];
+          }
+        }
+        const res = await fetchLiveJobWorkPageRecords(targetSheetUrl);
+        return res.data || [];
+      };
+
+      const [sitesRes, tappersRes, officeRes, supervisorsRes, tasksRes, jobCatRes, materialsRes, jobWorksRes] =
+        await Promise.allSettled([
+          token
+            ? readSitesFromGoogleSheet(token, spreadsheetId)
+            : fetchLiveSiteRecords(targetSheetUrl).then(r => r.data || []),
+          token
+            ? readTappersFromGoogleSheet(token, spreadsheetId)
+            : fetchLiveTapperRecords(targetSheetUrl).then(r => r.data || []),
+          loadOfficeStaff(),
+          token
+            ? readSupervisorsFromGoogleSheet(token, spreadsheetId)
+            : fetchLiveSupervisorRecords(targetSheetUrl).then(r => r.data || []),
+          loadTasks(),
+          loadJobCatalog(),
+          loadMaterialsPage(),
+          loadJobWorkPage()
+        ]);
+
+      if (sitesRes.status === 'fulfilled' && Array.isArray(sitesRes.value)) {
+        setGoogleSites(sitesRes.value);
+      }
+      if (tappersRes.status === 'fulfilled' && Array.isArray(tappersRes.value)) {
+        setGoogleTappers(tappersRes.value);
+      }
+      if (officeRes.status === 'fulfilled' && Array.isArray(officeRes.value)) {
+        setGoogleOfficeStaff(officeRes.value);
+      }
+      if (supervisorsRes.status === 'fulfilled' && Array.isArray(supervisorsRes.value)) {
+        setGoogleSupervisors(supervisorsRes.value);
+      }
+      if (tasksRes.status === 'fulfilled' && Array.isArray(tasksRes.value)) {
+        setGoogleTasks(tasksRes.value);
+      }
+      if (jobCatRes.status === 'fulfilled' && jobCatRes.value) {
+        setGoogleJobTypes(jobCatRes.value.jobTypes || []);
+      }
+      if (materialsRes.status === 'fulfilled' && Array.isArray(materialsRes.value)) {
+        setGoogleMaterials(materialsRes.value);
+      }
+      if (jobWorksRes.status === 'fulfilled' && Array.isArray(jobWorksRes.value)) {
+        setGoogleJobWorks(jobWorksRes.value);
+      }
+    } finally {
+      setIsLoadingMasters(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshMasterLists();
+  }, [accessToken, spreadsheetId]);
+
+  const normalizedMasters = useMemo(() => normalizeMasterDirectory(store.masters), [store.masters]);
+  const tasks = useMemo<TaskItem[]>(() => {
+    const map = new Map<string, TaskItem>();
+    googleTasks.forEach(t => {
+      if (!deletedTaskIds.has(t.id)) {
+        map.set(t.id, t);
+      }
+    });
+    (store.tasks || []).forEach(local => {
+      if (deletedTaskIds.has(local.id)) return;
+      const remote = map.get(local.id);
+      if (!remote) {
+        map.set(local.id, local);
+      } else {
+        const localStamp = local.updatedAt || local.createdAt || '';
+        const remoteStamp = remote.updatedAt || remote.createdAt || '';
+        map.set(local.id, remoteStamp > localStamp ? remote : local);
+      }
+    });
+    return Array.from(map.values()).sort((a, b) =>
+      (b.createdAt || '').localeCompare(a.createdAt || '')
+    );
+  }, [googleTasks, store.tasks, deletedTaskIds]);
+  const materials = useMemo<MaterialItem[]>(() => {
+    const map = new Map<string, MaterialItem>();
+    googleMaterials.forEach(m => {
+      const clean = (m.name || '').trim();
+      if (clean && !map.has(clean.toLowerCase())) {
+        map.set(clean.toLowerCase(), m);
+      }
+    });
+    (store.materials || []).forEach(local => {
+      const clean = (local.name || '').trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, local);
+      } else {
+        const localStamp = local.updatedAt || local.createdAt || '';
+        const remoteStamp = existing.updatedAt || existing.createdAt || '';
+        if (localStamp >= remoteStamp) {
+          map.set(key, local);
+        }
+      }
+    });
+    return Array.from(map.values());
+  }, [store.materials, googleMaterials]);
+  const materialPurchases = useMemo(() => store.materialPurchases || [], [store.materialPurchases]);
+
+  const mergedJobWorkRecords = useMemo<JobWorkRecord[]>(() => {
+    const deletedSet = new Set(store.deletedSheet3Ids || []);
+    const map = new Map<string, JobWorkRecord>();
+    // Load strictly from the "job work" page in Google Sheet
+    googleJobWorks.forEach(gw => {
+      if (deletedSet.has(gw.id) || deletedJobWorkIds.has(gw.id)) return;
+      const edited = store.editedSheet3?.[gw.id];
+      map.set(gw.id, edited || gw);
+    });
+    // Include locally created job works saved via Create Job Work while/until synced to Google Sheet
+    (store.createdSheet3 || []).forEach(local => {
+      if (deletedSet.has(local.id) || deletedJobWorkIds.has(local.id)) return;
+      if (!map.has(local.id)) {
+        map.set(local.id, local);
+      }
+    });
+    return Array.from(map.values());
+  }, [googleJobWorks, store.createdSheet3, store.deletedSheet3Ids, store.editedSheet3, deletedJobWorkIds]);
+
+  const {
+    sitePageOptions,
+    tapperWorkerOptions,
+    officeEmployeeOptions,
+    officeOnlyWorkerOptions,
+    supervisorOnlyWorkerOptions,
+    workerOptions,
+    monitoringSupervisorOptions,
+    monitoringOfficeOptions,
+    accountingPrimaryOptions,
+    accountingOtherOptions
+  } = useMemo(() => {
+    const siteMap = new Map<string, string>();
+    const tapperMap = new Map<string, string>();
+    const officeMap = new Map<string, { name: string; role: string; department: string }>();
+    const supervisorMap = new Map<string, string>();
+
+    // Sites strictly from the Site page in Google Sheet (+ synced Site masters)
+    googleSites.forEach(s => {
+      const name = (s.name || '').trim();
+      if (name && !siteMap.has(name.toLowerCase())) {
+        siteMap.set(name.toLowerCase(), name);
+      }
+    });
+    normalizedMasters.site.forEach(s => {
+      const name = (s.name || '').trim();
+      if (name && !siteMap.has(name.toLowerCase())) {
+        siteMap.set(name.toLowerCase(), name);
+      }
+    });
+
+    // Tappers strictly from the Tapper page in Google Sheet (+ synced Tapper masters)
+    googleTappers.forEach(t => {
+      const name = (t.name || '').trim();
+      if (name && !tapperMap.has(name.toLowerCase())) {
+        tapperMap.set(name.toLowerCase(), name);
+      }
+    });
+    normalizedMasters.tapper.forEach(t => {
+      const name = (t.name || '').trim();
+      if (name && !tapperMap.has(name.toLowerCase())) {
+        tapperMap.set(name.toLowerCase(), name);
+      }
+    });
+
+    // Staff strictly from the Office page in Google Sheet (+ synced staffDetails)
+    googleOfficeStaff.forEach(emp => {
+      const name = (emp.name || '').trim();
+      if (name && !officeMap.has(name.toLowerCase())) {
+        officeMap.set(name.toLowerCase(), {
+          name,
+          role: (emp.role || '').trim(),
+          department: (emp.department || '').trim()
+        });
+      }
+    });
+    (store.staffDetails || []).forEach(emp => {
+      const name = (emp.name || '').trim();
+      if (!name) return;
+      const key = name.toLowerCase();
+      const existing = officeMap.get(key);
+      if (!existing) {
+        officeMap.set(key, {
+          name,
+          role: (emp.role || '').trim(),
+          department: (emp.department || '').trim()
+        });
+      } else if (!existing.role && emp.role) {
+        officeMap.set(key, {
+          ...existing,
+          role: emp.role.trim(),
+          department: existing.department || (emp.department || '').trim()
+        });
+      }
+    });
+
+    // Supervisors strictly from the Supervisor page in Google Sheet (+ synced Supervisor masters)
+    googleSupervisors.forEach(sup => {
+      const name = (sup.name || '').trim();
+      if (name && !supervisorMap.has(name.toLowerCase())) {
+        supervisorMap.set(name.toLowerCase(), name);
+      }
+    });
+    normalizedMasters.supervisor.forEach(sup => {
+      const name = (sup.name || '').trim();
+      if (name && !supervisorMap.has(name.toLowerCase())) {
+        supervisorMap.set(name.toLowerCase(), name);
+      }
+    });
+
+    const sortList = (arr: string[]) =>
+      [...arr].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+
+    const sortedSites = sortList(Array.from(siteMap.values()));
+    const sortedTappers = sortList(Array.from(tapperMap.values()));
+    const sortedOfficeEntries = Array.from(officeMap.values()).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    );
+    const sortedOffice = sortedOfficeEntries.map(e => e.name);
+    const sortedSupervisors = sortList(Array.from(supervisorMap.values()));
+    const officeOnly = sortedOffice.filter(name => !tapperMap.has(name.toLowerCase()));
+    const supervisorOnly = sortedSupervisors.filter(
+      name => !tapperMap.has(name.toLowerCase()) && !officeMap.has(name.toLowerCase())
+    );
+    const combinedWorkers = sortList([...sortedTappers, ...officeOnly, ...supervisorOnly]);
+
+    const monOffice = sortedOfficeEntries.filter(
+      e => !supervisorMap.has(e.name.toLowerCase())
+    );
+    const isAccountingRole = (e: { role: string; department: string }) =>
+      /account|finance|audit|cashier|billing|bookkeep/i.test(`${e.role} ${e.department}`);
+    const accPrimary = sortedOfficeEntries.filter(isAccountingRole);
+    const accOther = sortedOfficeEntries.filter(e => !isAccountingRole(e));
+
+    return {
+      sitePageOptions: sortedSites,
+      tapperWorkerOptions: sortedTappers,
+      officeEmployeeOptions: sortedOffice,
+      officeOnlyWorkerOptions: officeOnly,
+      supervisorOnlyWorkerOptions: supervisorOnly,
+      workerOptions: combinedWorkers,
+      monitoringSupervisorOptions: sortedSupervisors,
+      monitoringOfficeOptions: monOffice,
+      accountingPrimaryOptions: accPrimary,
+      accountingOtherOptions: accOther
+    };
+  }, [
+    googleSites,
+    googleTappers,
+    googleOfficeStaff,
+    googleSupervisors,
+    store.staffDetails,
+    normalizedMasters
+  ]);
+
+  const showSuccess = (text: string) => {
+    setBanner({ tone: 'success', text });
+    window.setTimeout(() => {
+      setBanner(prev => (prev?.text === text ? null : prev));
+    }, 5000);
+  };
+
+  const showWarn = (text: string) => {
+    setBanner({ tone: 'warn', text });
+  };
+
+  const showError = (text: string) => {
+    setBanner({ tone: 'error', text });
+  };
+
+  const persistTaskToGoogleSheet = async (
+    task: TaskItem,
+    mode: 'append' | 'update',
+    tokenOverride?: string | null
+  ): Promise<{ synced: boolean; error?: string }> => {
+    const token = tokenOverride !== undefined ? tokenOverride : accessToken;
+    try {
+      if (token) {
+        if (mode === 'update') {
+          await updateTaskInGoogleSheet(token, task, spreadsheetId);
+        } else {
+          await appendTaskToGoogleSheet(token, task, spreadsheetId);
+        }
+        void markAppsScriptSyncedIds([task.id]);
+        return { synced: true };
+      }
+
+      const scriptRes = await syncWithAppsScript({
+        action: mode,
+        sheet: 'taskManagement',
+        record: task
+      });
+      if (scriptRes.success) {
+        return { synced: true };
+      }
+      return { synced: false, error: scriptRes.message };
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('401')) {
+        clearCachedAccessToken();
+        setAccessToken(null);
+      }
+      return { synced: false, error: msg };
+    }
+  };
+
+  const persistJobTypeToGoogleSheet = async (
+    payload: { id: string; jobType: string; createdAt: string },
+    tokenOverride?: string | null
+  ): Promise<{ synced: boolean; error?: string }> => {
+    const token = tokenOverride !== undefined ? tokenOverride : accessToken;
+    if (token) {
+      try {
+        await appendJobTypeToJobSheet(
+          token,
+          payload.jobType,
+          payload.id,
+          spreadsheetId,
+          payload.createdAt
+        );
+        const jtSlug = payload.jobType.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'item';
+        void markAppsScriptSyncedIds([payload.id, `jt-${jtSlug}`]);
+        return { synced: true };
+      } catch (err: any) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('401')) {
+          clearCachedAccessToken();
+          setAccessToken(null);
+        } else {
+          return { synced: false, error: msg };
+        }
+      }
+    }
+
+    try {
+      const scriptRes = await syncWithAppsScript({
+        action: 'append',
+        sheet: 'job',
+        record: {
+          id: payload.id,
+          entryType: 'jobType',
+          jobType: payload.jobType,
+          createdAt: payload.createdAt
+        }
+      });
+      if (scriptRes.success) {
+        return { synced: true };
+      }
+      return { synced: false, error: scriptRes.message };
+    } catch (err: any) {
+      return { synced: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const persistMaterialToMaterialsSheet = async (
+    material: MaterialItem,
+    tokenOverride?: string | null
+  ): Promise<{ synced: boolean; error?: string }> => {
+    const token = tokenOverride !== undefined ? tokenOverride : accessToken;
+    if (token) {
+      try {
+        await appendMaterialToMaterialsSheet(token, material, spreadsheetId);
+        void markAppsScriptSyncedIds([material.id]);
+        return { synced: true };
+      } catch (err: any) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('401')) {
+          clearCachedAccessToken();
+          setAccessToken(null);
+        } else {
+          return { synced: false, error: msg };
+        }
+      }
+    }
+
+    try {
+      const scriptRes = await syncWithAppsScript({
+        action: 'append',
+        sheet: 'materials',
+        record: material
+      });
+      if (scriptRes.success) {
+        return { synced: true };
+      }
+      return { synced: false, error: scriptRes.message };
+    } catch (err: any) {
+      return { synced: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const persistJobWorkToGoogleSheet = async (
+    record: JobWorkRecord,
+    mode: 'append' | 'update',
+    tokenOverride?: string | null
+  ): Promise<{ synced: boolean; error?: string }> => {
+    const token = tokenOverride !== undefined ? tokenOverride : accessToken;
+    if (token) {
+      try {
+        if (mode === 'update') {
+          await updateJobWorkInJobWorkSheet(token, record, spreadsheetId);
+        } else {
+          await appendJobWorkToJobWorkSheet(token, record, spreadsheetId);
+        }
+        void markAppsScriptSyncedIds([`jobWork:${record.id}`, record.id]);
+        return { synced: true };
+      } catch (err: any) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('401')) {
+          clearCachedAccessToken();
+          setAccessToken(null);
+        } else {
+          return { synced: false, error: msg };
+        }
+      }
+    }
+
+    try {
+      const scriptRes = await syncWithAppsScript({
+        action: mode,
+        sheet: 'jobWork',
+        record
+      });
+      if (scriptRes.success) {
+        return { synced: true };
+      }
+      return { synced: false, error: scriptRes.message };
+    } catch (err: any) {
+      return { synced: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const handleConnectGoogleSheet = async () => {
+    try {
+      const result = await googleSignIn();
+      setAccessToken(result.accessToken);
+      setIsSyncingTasks(true);
+      try {
+        const [syncedTasks, syncedJobCatalog, syncedMaterials, syncedJobWorks] = await Promise.all([
+          syncTasksToGoogleSheet(result.accessToken, store.tasks || [], spreadsheetId),
+          syncJobCatalogToGoogleSheet(
+            result.accessToken,
+            store.customJobTypes || [],
+            [],
+            spreadsheetId
+          ),
+          syncMaterialsToGoogleSheet(result.accessToken, store.materials || [], spreadsheetId),
+          syncJobWorksToJobWorkSheet(result.accessToken, store.createdSheet3 || [], spreadsheetId)
+        ]);
+        setGoogleTasks(syncedTasks.allRecords);
+        setGoogleJobTypes(syncedJobCatalog.catalog.jobTypes);
+        setGoogleMaterials(syncedMaterials.allRecords);
+        setGoogleJobWorks(syncedJobWorks.allRecords);
+        await refreshMasterLists(result.accessToken);
+        const totalPushed =
+          syncedTasks.pushedCount +
+          syncedJobCatalog.pushedCount +
+          syncedMaterials.pushedCount +
+          syncedJobWorks.pushedCount;
+        showSuccess(
+          totalPushed > 0
+            ? `Connected as ${result.user.email} and synced ${syncedTasks.pushedCount} task(s), ${syncedJobWorks.pushedCount} job work(s), ${syncedJobCatalog.pushedCount} job type(s) & ${syncedMaterials.pushedCount} material(s).`
+            : `Connected to Google Sheet as ${result.user.email}.`
+        );
+      } finally {
+        setIsSyncingTasks(false);
+      }
+    } catch (err: any) {
+      showError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    }
+  };
+
+  const handleSyncAllTasksToSheet = async () => {
+    if (!accessToken) {
+      await handleConnectGoogleSheet();
+      return;
+    }
+    setIsSyncingTasks(true);
+    try {
+      const [syncedTasks, syncedJobCatalog, syncedMaterials, syncedJobWorks] = await Promise.all([
+        syncTasksToGoogleSheet(accessToken, tasks, spreadsheetId),
+        syncJobCatalogToGoogleSheet(
+          accessToken,
+          store.customJobTypes || [],
+          [],
+          spreadsheetId
+        ),
+        syncMaterialsToGoogleSheet(accessToken, materials, spreadsheetId),
+        syncJobWorksToJobWorkSheet(accessToken, store.createdSheet3 || [], spreadsheetId)
+      ]);
+      setGoogleTasks(syncedTasks.allRecords);
+      setGoogleJobTypes(syncedJobCatalog.catalog.jobTypes);
+      setGoogleMaterials(syncedMaterials.allRecords);
+      setGoogleJobWorks(syncedJobWorks.allRecords);
+      const totalPushed =
+        syncedTasks.pushedCount +
+        syncedJobCatalog.pushedCount +
+        syncedMaterials.pushedCount +
+        syncedJobWorks.pushedCount;
+      showSuccess(
+        totalPushed > 0
+          ? `Synced ${syncedTasks.pushedCount} task(s), ${syncedJobWorks.pushedCount} job work(s) to "${syncedJobWorks.sheetTitle}", ${syncedJobCatalog.pushedCount} job type(s) to "${syncedJobCatalog.sheetTitle}" & ${syncedMaterials.pushedCount} material(s) to "${syncedMaterials.sheetTitle}".`
+          : `Google Sheets ("${syncedTasks.sheetTitle}", "${syncedJobWorks.sheetTitle}", "${syncedJobCatalog.sheetTitle}" & "${syncedMaterials.sheetTitle}") are up to date.`
+      );
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('401')) {
+        clearCachedAccessToken();
+        setAccessToken(null);
+      }
+      showError(`Failed to sync to Google Sheet: ${msg}`);
+    } finally {
+      setIsSyncingTasks(false);
+    }
+  };
+
+  // ==================== 1. CREATE TASK STATE & HANDLERS ====================
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  const [taskTitle, setTaskTitle] = useState('');
+  const [taskAssignee, setTaskAssignee] = useState('');
+  const [taskPriority, setTaskPriority] = useState<TaskPriority>('Medium');
+  const [taskStatus, setTaskStatus] = useState<TaskStatus>('Pending');
+  const [taskDueDate, setTaskDueDate] = useState(getTodayIso);
+  const [taskNotes, setTaskNotes] = useState('');
+  const [taskReplyNote, setTaskReplyNote] = useState('');
+  const [completingTask, setCompletingTask] = useState<TaskItem | null>(null);
+  const [completingReplyNote, setCompletingReplyNote] = useState('');
+  const [inlineReplyTaskId, setInlineReplyTaskId] = useState<string | null>(null);
+  const [inlineReplyText, setInlineReplyText] = useState('');
+
+  const [taskSearch, setTaskSearch] = useState('');
+  const [taskStatusFilter, setTaskStatusFilter] = useState<'ALL' | TaskStatus>('ALL');
+  const [taskPriorityFilter, setTaskPriorityFilter] = useState<'ALL' | TaskPriority>('ALL');
+
+  const resetTaskForm = () => {
+    setEditingTaskId(null);
+    setTaskTitle('');
+    setTaskAssignee('');
+    setTaskPriority('Medium');
+    setTaskStatus('Pending');
+    setTaskDueDate(getTodayIso());
+    setTaskNotes('');
+    setTaskReplyNote('');
+  };
+
+  const handleSaveTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!taskTitle.trim()) {
+      showError('Please enter a task title.');
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    setIsSavingTask(true);
+
+    try {
+      if (editingTaskId) {
+        const existingTask = tasks.find(t => t.id === editingTaskId);
+        const updatedTask: TaskItem = {
+          ...(existingTask || { id: editingTaskId, createdAt: nowIso }),
+          id: editingTaskId,
+          title: taskTitle.trim(),
+          assignee: taskAssignee.trim() || 'Unassigned',
+          priority: taskPriority,
+          status: taskStatus,
+          dueDate: taskDueDate || getTodayIso(),
+          notes: taskNotes.trim(),
+          replyNote: taskReplyNote.trim(),
+          createdAt: existingTask?.createdAt || nowIso,
+          updatedAt: nowIso
+        };
+
+        const localExists = (store.tasks || []).some(t => t.id === editingTaskId);
+        const nextStoreTasks = localExists
+          ? (store.tasks || []).map(t => (t.id === editingTaskId ? updatedTask : t))
+          : [updatedTask, ...(store.tasks || [])];
+
+        setGoogleTasks(prev =>
+          prev.some(t => t.id === updatedTask.id)
+            ? prev.map(t => (t.id === updatedTask.id ? updatedTask : t))
+            : [updatedTask, ...prev]
+        );
+        const [, sheetRes] = await Promise.all([
+          Promise.resolve(onUpdateStore({ ...store, tasks: nextStoreTasks }, { skipAutoSync: true })),
+          persistTaskToGoogleSheet(updatedTask, 'update')
+        ]);
+        if (sheetRes.synced) {
+          showSuccess(`Updated task "${updatedTask.title}" in Task Management Google Sheet page.`);
+        } else {
+          showWarn(
+            `Updated task "${updatedTask.title}" locally. Connect Google Sheet or update Code.gs to push directly to the Task Management page.`
+          );
+        }
+        resetTaskForm();
+        return;
+      }
+
+      const newTask: TaskItem = {
+        id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title: taskTitle.trim(),
+        assignee: taskAssignee.trim() || 'Unassigned',
+        priority: taskPriority,
+        status: taskStatus,
+        dueDate: taskDueDate || getTodayIso(),
+        notes: taskNotes.trim(),
+        replyNote: taskReplyNote.trim(),
+        createdAt: nowIso
+      };
+
+      setGoogleTasks(prev => [newTask, ...prev]);
+      const [, sheetRes] = await Promise.all([
+        Promise.resolve(
+          onUpdateStore(
+            {
+              ...store,
+              tasks: [newTask, ...(store.tasks || [])]
+            },
+            { skipAutoSync: true }
+          )
+        ),
+        persistTaskToGoogleSheet(newTask, 'append')
+      ]);
+      if (sheetRes.synced) {
+        showSuccess(`Saved task "${newTask.title}" to Task Management page in Google Sheet.`);
+      } else {
+        showWarn(
+          `Saved task "${newTask.title}" locally. Connect Google Sheet or update Code.gs to save directly to the Task Management page.`
+        );
+      }
+      resetTaskForm();
+    } finally {
+      setIsSavingTask(false);
+    }
+  };
+
+  const handleEditTask = (t: TaskItem) => {
+    setEditingTaskId(t.id);
+    setTaskTitle(t.title);
+    setTaskAssignee(t.assignee === 'Unassigned' ? '' : t.assignee);
+    setTaskPriority(t.priority);
+    setTaskStatus(t.status);
+    setTaskDueDate(t.dueDate || getTodayIso());
+    setTaskNotes(t.notes || '');
+    setTaskReplyNote(t.replyNote || '');
+    setActiveSubTab('create_task');
+  };
+
+  const handleChangeTaskStatus = async (task: TaskItem, nextStatus: TaskStatus) => {
+    if (nextStatus === task.status) return;
+    if (nextStatus === 'Completed') {
+      setCompletingTask(task);
+      setCompletingReplyNote(task.replyNote || '');
+      return;
+    }
+    const updatedTask: TaskItem = {
+      ...task,
+      status: nextStatus,
+      updatedAt: new Date().toISOString()
+    };
+    const localExists = (store.tasks || []).some(t => t.id === task.id);
+    const nextStoreTasks = localExists
+      ? (store.tasks || []).map(t => (t.id === task.id ? updatedTask : t))
+      : [updatedTask, ...(store.tasks || [])];
+    setGoogleTasks(prev =>
+      prev.some(t => t.id === updatedTask.id)
+        ? prev.map(t => (t.id === updatedTask.id ? updatedTask : t))
+        : prev
+    );
+    const [, sheetRes] = await Promise.all([
+      Promise.resolve(onUpdateStore({ ...store, tasks: nextStoreTasks }, { skipAutoSync: true })),
+      persistTaskToGoogleSheet(updatedTask, 'update')
+    ]);
+    if (sheetRes.synced) {
+      showSuccess(`Task "${task.title}" marked as ${nextStatus} in Task Management sheet.`);
+    } else {
+      showSuccess(`Task "${task.title}" marked as ${nextStatus}.`);
+    }
+  };
+
+  const handleConfirmCompleteTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!completingTask) return;
+    const nowIso = new Date().toISOString();
+    const cleanedReply = completingReplyNote.trim();
+    const updatedTask: TaskItem = {
+      ...completingTask,
+      status: 'Completed' as TaskStatus,
+      replyNote: cleanedReply,
+      updatedAt: nowIso
+    };
+    const localExists = (store.tasks || []).some(t => t.id === completingTask.id);
+    const nextStoreTasks = localExists
+      ? (store.tasks || []).map(t => (t.id === completingTask.id ? updatedTask : t))
+      : [updatedTask, ...(store.tasks || [])];
+    setGoogleTasks(prev =>
+      prev.some(t => t.id === updatedTask.id)
+        ? prev.map(t => (t.id === updatedTask.id ? updatedTask : t))
+        : prev
+    );
+    if (editingTaskId === completingTask.id) {
+      setTaskStatus('Completed');
+      setTaskReplyNote(cleanedReply);
+    }
+    const completedTitle = completingTask.title;
+    setCompletingTask(null);
+    setCompletingReplyNote('');
+    const [, sheetRes] = await Promise.all([
+      Promise.resolve(onUpdateStore({ ...store, tasks: nextStoreTasks }, { skipAutoSync: true })),
+      persistTaskToGoogleSheet(updatedTask, 'update')
+    ]);
+    showSuccess(
+      sheetRes.synced
+        ? `Task "${completedTitle}" marked as Completed and saved to Task Management sheet.`
+        : cleanedReply
+        ? `Task "${completedTitle}" marked as Completed with reply note.`
+        : `Task "${completedTitle}" marked as Completed.`
+    );
+  };
+
+  const handleStartInlineReply = (task: TaskItem) => {
+    setInlineReplyTaskId(task.id);
+    setInlineReplyText(task.replyNote || '');
+  };
+
+  const handleSaveInlineReply = async (taskId: string) => {
+    const existingTask = tasks.find(t => t.id === taskId);
+    if (!existingTask) return;
+    const nowIso = new Date().toISOString();
+    const cleaned = inlineReplyText.trim();
+    const updatedTask: TaskItem = {
+      ...existingTask,
+      replyNote: cleaned,
+      updatedAt: nowIso
+    };
+    const localExists = (store.tasks || []).some(t => t.id === taskId);
+    const nextStoreTasks = localExists
+      ? (store.tasks || []).map(t => (t.id === taskId ? updatedTask : t))
+      : [updatedTask, ...(store.tasks || [])];
+    setGoogleTasks(prev =>
+      prev.some(t => t.id === taskId)
+        ? prev.map(t => (t.id === taskId ? updatedTask : t))
+        : prev
+    );
+    if (editingTaskId === taskId) {
+      setTaskReplyNote(cleaned);
+    }
+    setInlineReplyTaskId(null);
+    setInlineReplyText('');
+    const [, sheetRes] = await Promise.all([
+      Promise.resolve(onUpdateStore({ ...store, tasks: nextStoreTasks }, { skipAutoSync: true })),
+      persistTaskToGoogleSheet(updatedTask, 'update')
+    ]);
+    showSuccess(
+      sheetRes.synced
+        ? 'Reply note saved to Task Management Google Sheet page.'
+        : 'Reply note saved.'
+    );
+  };
+
+  const handleDeleteTask = async (taskId: string) => {
+    setDeletedTaskIds(prev => new Set(prev).add(taskId));
+    const nextStoreTasks = (store.tasks || []).filter(t => t.id !== taskId);
+    setGoogleTasks(prev => prev.filter(t => t.id !== taskId));
+    if (editingTaskId === taskId) resetTaskForm();
+    if (inlineReplyTaskId === taskId) {
+      setInlineReplyTaskId(null);
+      setInlineReplyText('');
+    }
+    const storePromise = Promise.resolve(onUpdateStore({ ...store, tasks: nextStoreTasks }, { skipAutoSync: true }));
+    const sheetPromise = (accessToken
+      ? deleteTaskFromGoogleSheet(accessToken, taskId, spreadsheetId)
+      : syncWithAppsScript({ action: 'delete', sheet: 'taskManagement', id: taskId })
+    ).catch(err => {
+      console.warn('Could not delete task from Google Sheet:', err);
+    });
+    await Promise.all([storePromise, sheetPromise]);
+    showSuccess('Task removed.');
+  };
+
+  const filteredTasks = useMemo(() => {
+    const q = taskSearch.trim().toLowerCase();
+    return tasks.filter(t => {
+      if (taskStatusFilter !== 'ALL' && t.status !== taskStatusFilter) return false;
+      if (taskPriorityFilter !== 'ALL' && t.priority !== taskPriorityFilter) return false;
+      if (!q) return true;
+      return (
+        t.title.toLowerCase().includes(q) ||
+        t.assignee.toLowerCase().includes(q) ||
+        (t.notes || '').toLowerCase().includes(q) ||
+        (t.replyNote || '').toLowerCase().includes(q)
+      );
+    });
+  }, [tasks, taskSearch, taskStatusFilter, taskPriorityFilter]);
+
+  // ==================== 2. CREATE JOB WORK STATE & HANDLERS ====================
+  const [editingJobId, setEditingJobId] = useState<string | null>(null);
+  const [linkedTaskId, setLinkedTaskId] = useState<string | null>(null);
+  const [jwDate, setJwDate] = useState(getTodayIso);
+  const [jwSite, setJwSite] = useState('');
+  const [jwJobType, setJwJobType] = useState('');
+  const [jwWorker, setJwWorker] = useState('');
+  const [jwMonitoringStaff, setJwMonitoringStaff] = useState('');
+  const [jwAccountingStaff, setJwAccountingStaff] = useState('');
+  const [jwMaterialId, setJwMaterialId] = useState('');
+  const [jwMaterialUsed, setJwMaterialUsed] = useState('');
+  const [jwMaterialQty, setJwMaterialQty] = useState('');
+  const [jwMaterialCost, setJwMaterialCost] = useState('');
+  const [deductStockOnSave, setDeductStockOnSave] = useState<boolean>(true);
+  const [jwUnitsDone, setJwUnitsDone] = useState('');
+  const [jwUnitType, setJwUnitType] = useState(WORK_UNITS[0]);
+  const [jwLaborCost, setJwLaborCost] = useState('');
+  const [jwOtherExp, setJwOtherExp] = useState('');
+  const [jwStatus, setJwStatus] = useState<'Completed' | 'In Progress' | 'Verified'>('Completed');
+  const [jwRemarks, setJwRemarks] = useState('');
+
+  const [jwSearch, setJwSearch] = useState('');
+  const [jwStatusFilter, setJwStatusFilter] = useState<'ALL' | 'Completed' | 'In Progress' | 'Verified'>('ALL');
+
+  const [showAddJobType, setShowAddJobType] = useState(false);
+  const [newJobTypeName, setNewJobTypeName] = useState('');
+  const [showAddJwMaterial, setShowAddJwMaterial] = useState(false);
+  const [newJwMatName, setNewJwMatName] = useState('');
+  const [newJwMatUnit, setNewJwMatUnit] = useState(MATERIAL_UNITS[0]);
+  const [newJwMatUnitCost, setNewJwMatUnitCost] = useState('');
+
+  // Job Types strictly from the job page in Google Sheet (+ locally added customJobTypes)
+  const jobTypeOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    googleJobTypes.forEach(j => {
+      const clean = (j || '').trim();
+      if (clean && !map.has(clean.toLowerCase())) map.set(clean.toLowerCase(), clean);
+    });
+    (store.customJobTypes || []).forEach(j => {
+      const clean = (j || '').trim();
+      if (clean && !map.has(clean.toLowerCase())) map.set(clean.toLowerCase(), clean);
+    });
+    return Array.from(map.values()).sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: 'base' })
+    );
+  }, [googleJobTypes, store.customJobTypes]);
+
+  const sortedMaterialOptions = useMemo(
+    () =>
+      [...materials].sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+      ),
+    [materials]
+  );
+
+  const handleAddNewJobType = async () => {
+    const cleaned = newJobTypeName.trim();
+    if (!cleaned) {
+      showError('Please enter a new Job Type name.');
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const jtId = `jt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const existingMatch = jobTypeOptions.find(j => j.toLowerCase() === cleaned.toLowerCase());
+    const alreadyInSheet = googleJobTypes.some(j => j.trim().toLowerCase() === cleaned.toLowerCase());
+
+    setIsSavingJobType(true);
+    try {
+      const targetName = existingMatch || cleaned;
+      const storePromise = !existingMatch
+        ? Promise.resolve(
+            onUpdateStore(
+              { ...store, customJobTypes: Array.from(new Set([...(store.customJobTypes || []), cleaned])) },
+              { skipAutoSync: true }
+            )
+          )
+        : Promise.resolve();
+      setJwJobType(targetName);
+      setShowAddJobType(false);
+      setNewJobTypeName('');
+
+      if (!alreadyInSheet) {
+        const [, sheetRes] = await Promise.all([
+          storePromise,
+          persistJobTypeToGoogleSheet({
+            id: jtId,
+            jobType: targetName,
+            createdAt: nowIso
+          })
+        ]);
+        if (sheetRes.synced) {
+          setGoogleJobTypes(prev =>
+            prev.some(j => j.trim().toLowerCase() === targetName.toLowerCase()) ? prev : [...prev, targetName]
+          );
+          showSuccess(`Saved Job Type "${targetName}" to job page in Google Sheet.`);
+        } else {
+          showWarn(
+            `Added Job Type "${targetName}" locally. Click "Connect Google Sheet" (or update Code.gs) to save directly to job page.`
+          );
+        }
+      } else {
+        await storePromise;
+        showSuccess(`Selected Job Type "${targetName}" from job sheet.`);
+      }
+    } finally {
+      setIsSavingJobType(false);
+    }
+  };
+
+  const handleAddNewJwMaterial = async () => {
+    const cleaned = newJwMatName.trim();
+    if (!cleaned) {
+      showError('Please enter a new Material Name.');
+      return;
+    }
+
+    setIsSavingJobMaterial(true);
+    try {
+      const existingMat = materials.find(m => m.name.trim().toLowerCase() === cleaned.toLowerCase());
+      const alreadyInSheet = googleMaterials.some(
+        m => m.name.trim().toLowerCase() === cleaned.toLowerCase()
+      );
+
+      if (existingMat) {
+        setJwMaterialId(existingMat.id);
+        setJwMaterialUsed(existingMat.name);
+        const qty = parseFloat(jwMaterialQty) || 0;
+        if (qty > 0 && existingMat.unitCost > 0) {
+          setJwMaterialCost(String(Math.round(qty * existingMat.unitCost * 100) / 100));
+        }
+        setShowAddJwMaterial(false);
+        setNewJwMatName('');
+        setNewJwMatUnitCost('');
+
+        if (!alreadyInSheet) {
+          const sheetRes = await persistMaterialToMaterialsSheet(existingMat);
+          if (sheetRes.synced) {
+            setGoogleMaterials(prev => [existingMat, ...prev]);
+            showSuccess(`Saved material "${existingMat.name}" to MATERIALS page in Google Sheet.`);
+          } else {
+            showWarn(
+              `Selected material "${existingMat.name}". Click "Connect Google Sheet" (or update Code.gs) to save directly to MATERIALS page.`
+            );
+          }
+        } else {
+          showSuccess(`Selected existing material "${existingMat.name}".`);
+        }
+        return;
+      }
+
+      const unitCost = parseFloat(newJwMatUnitCost) || 0;
+      const nowIso = new Date().toISOString();
+      const newMat: MaterialItem = {
+        id: `mat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: cleaned,
+        category: '',
+        unit: newJwMatUnit,
+        stockQty: 0,
+        reorderLevel: 5,
+        unitCost,
+        supplier: '',
+        notes: 'Added from Create Job Work',
+        createdAt: nowIso
+      };
+      setJwMaterialId(newMat.id);
+      setJwMaterialUsed(newMat.name);
+      const qty = parseFloat(jwMaterialQty) || 0;
+      if (qty > 0 && unitCost > 0) {
+        setJwMaterialCost(String(Math.round(qty * unitCost * 100) / 100));
+      }
+      setShowAddJwMaterial(false);
+      setNewJwMatName('');
+      setNewJwMatUnitCost('');
+
+      const [, sheetRes] = await Promise.all([
+        Promise.resolve(onUpdateStore({ ...store, materials: [newMat, ...(store.materials || [])] }, { skipAutoSync: true })),
+        persistMaterialToMaterialsSheet(newMat)
+      ]);
+      if (sheetRes.synced) {
+        setGoogleMaterials(prev => [newMat, ...prev]);
+        showSuccess(`Saved material "${newMat.name}" to MATERIALS page in Google Sheet.`);
+      } else {
+        showWarn(
+          `Added material "${newMat.name}" locally. Click "Connect Google Sheet" (or update Code.gs) to save directly to MATERIALS page.`
+        );
+      }
+    } finally {
+      setIsSavingJobMaterial(false);
+    }
+  };
+
+  const resetJobWorkForm = () => {
+    setEditingJobId(null);
+    setLinkedTaskId(null);
+    setJwDate(getTodayIso());
+    setJwSite('');
+    setJwJobType('');
+    setJwWorker('');
+    setJwMonitoringStaff('');
+    setJwAccountingStaff('');
+    setJwMaterialId('');
+    setJwMaterialUsed('');
+    setJwMaterialQty('');
+    setJwMaterialCost('');
+    setDeductStockOnSave(true);
+    setJwUnitsDone('');
+    setJwUnitType(WORK_UNITS[0]);
+    setJwLaborCost('');
+    setJwOtherExp('');
+    setJwStatus('Completed');
+    setJwRemarks('');
+    setShowAddJobType(false);
+    setNewJobTypeName('');
+    setShowAddJwMaterial(false);
+    setNewJwMatName('');
+    setNewJwMatUnitCost('');
+  };
+
+  const handleSelectJwMaterial = (matName: string) => {
+    setJwMaterialUsed(matName);
+    const mat = materials.find(m => m.name.trim().toLowerCase() === matName.trim().toLowerCase());
+    setJwMaterialId(mat?.id || '');
+    if (!mat) return;
+    const qty = parseFloat(jwMaterialQty) || 0;
+    if (qty > 0 && mat.unitCost > 0) {
+      setJwMaterialCost(String(Math.round(qty * mat.unitCost * 100) / 100));
+    }
+  };
+
+  const handleJwMaterialQtyChange = (val: string) => {
+    setJwMaterialQty(val);
+    const mat = materials.find(m => m.id === jwMaterialId);
+    const qty = parseFloat(val) || 0;
+    if (mat && mat.unitCost > 0 && qty >= 0) {
+      setJwMaterialCost(qty > 0 ? String(Math.round(qty * mat.unitCost * 100) / 100) : '');
+    }
+  };
+
+  const computedJwTotal = useMemo(() => {
+    const labor = parseFloat(jwLaborCost) || 0;
+    const matCost = parseFloat(jwMaterialCost) || 0;
+    const other = parseFloat(jwOtherExp) || 0;
+    return Math.round((labor + matCost + other) * 100) / 100;
+  }, [jwLaborCost, jwMaterialCost, jwOtherExp]);
+
+  const computedJwRate = useMemo(() => {
+    const units = parseFloat(jwUnitsDone) || 0;
+    const labor = parseFloat(jwLaborCost) || 0;
+    return units > 0 ? Math.round((labor / units) * 100) / 100 : 0;
+  }, [jwUnitsDone, jwLaborCost]);
+
+  const handleSaveJobWork = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!jwSite.trim() || !jwWorker.trim() || !jwJobType.trim() || !jwDate) {
+      showError('Date, Job Type, Site // Block, and Worker are required for Job Work.');
+      return;
+    }
+
+    const units = parseFloat(jwUnitsDone) || 0;
+    const labor = parseFloat(jwLaborCost) || 0;
+    const matCost = parseFloat(jwMaterialCost) || 0;
+    const other = parseFloat(jwOtherExp) || 0;
+    const total = Math.round((labor + matCost + other) * 100) / 100;
+    const ratePerUnit = units > 0 ? Math.round((labor / units) * 100) / 100 : 0;
+    const matQty = parseFloat(jwMaterialQty) || 0;
+    const matName = jwMaterialUsed.trim();
+
+    setIsSavingJobWork(true);
+    try {
+      if (editingJobId) {
+        const existing = mergedJobWorkRecords.find(r => r.id === editingJobId);
+        const updatedRec: JobWorkRecord = {
+          id: editingJobId,
+          rawId: existing?.rawId || editingJobId,
+          date: formatIsoToDisplayDashDate(jwDate),
+          isoDate: jwDate,
+          site: jwSite.trim(),
+          jobType: jwJobType.trim() || 'Job Work',
+          worker: jwWorker.trim(),
+          monitoringStaff: jwMonitoringStaff.trim() || undefined,
+          accountingStaff: jwAccountingStaff.trim() || undefined,
+          materialUsed: matName,
+          materialQty: matQty,
+          unitsDone: units,
+          unitType: jwUnitType || 'Trees',
+          ratePerUnit,
+          laborCost: labor,
+          materialCost: matCost,
+          otherExp: other,
+          totalAmount: total,
+          status: jwStatus,
+          remarks:
+            jwRemarks.trim() ||
+            (matName ? `Material: ${matName}${matQty > 0 ? ` (${matQty})` : ''}` : '')
+        };
+
+        const isCreatedLocally = store.createdSheet3.some(c => c.id === editingJobId);
+        const nextCreated = isCreatedLocally
+          ? store.createdSheet3.map(c => (c.id === editingJobId ? updatedRec : c))
+          : store.createdSheet3;
+        const nextEdited = { ...store.editedSheet3, [editingJobId]: updatedRec };
+
+        const [, sheetRes] = await Promise.all([
+          Promise.resolve(
+            onUpdateStore(
+              {
+                ...store,
+                createdSheet3: nextCreated,
+                editedSheet3: nextEdited,
+                auditLog: [
+                  {
+                    id: `aud-${Date.now()}`,
+                    sheetType: 'sheet3' as const,
+                    action: 'edit' as const,
+                    recordId: editingJobId,
+                    summary: `${updatedRec.worker} · ${updatedRec.site} (${updatedRec.jobType})`,
+                    amount: total,
+                    isoDate: updatedRec.isoDate,
+                    timestamp: new Date().toISOString()
+                  },
+                  ...store.auditLog
+                ].slice(0, 250)
+              },
+              { skipAutoSync: true }
+            )
+          ),
+          persistJobWorkToGoogleSheet(updatedRec, 'update')
+        ]);
+        if (sheetRes.synced) {
+          setGoogleJobWorks(prev =>
+            prev.some(g => g.id === updatedRec.id)
+              ? prev.map(g => (g.id === updatedRec.id ? updatedRec : g))
+              : [updatedRec, ...prev]
+          );
+          showSuccess(`Updated Job Work for ${updatedRec.site} in the job work page in Google Sheet.`);
+        } else {
+          showWarn(
+            `Updated Job Work locally. Click "Connect Google Sheet" (or update Code.gs) to update the job work page in Google Sheet.`
+          );
+        }
+        resetJobWorkForm();
+        return;
+      }
+
+      const newId = `custom-s3-${Date.now()}`;
+      const newRec: JobWorkRecord = {
+        id: newId,
+        rawId: `JW-${store.createdSheet3.length + 1}`,
+        date: formatIsoToDisplayDashDate(jwDate),
+        isoDate: jwDate,
+        site: jwSite.trim(),
+        jobType: jwJobType.trim() || 'Job Work',
+        worker: jwWorker.trim(),
+        monitoringStaff: jwMonitoringStaff.trim() || undefined,
+        accountingStaff: jwAccountingStaff.trim() || undefined,
+        materialUsed: matName,
+        materialQty: matQty,
+        unitsDone: units,
+        unitType: jwUnitType || 'Trees',
+        ratePerUnit,
+        laborCost: labor,
+        materialCost: matCost,
+        otherExp: other,
+        totalAmount: total,
+        status: jwStatus,
+        remarks:
+          jwRemarks.trim() ||
+          (matName ? `Material: ${matName}${matQty > 0 ? ` (${matQty})` : ''}` : '')
+      };
+
+      // Deduct stock if linked to a catalog material
+      let nextMaterials = materials;
+      if (deductStockOnSave && matQty > 0 && (jwMaterialId || matName)) {
+        nextMaterials = materials.map(m => {
+          const matches = jwMaterialId
+            ? m.id === jwMaterialId
+            : m.name.trim().toLowerCase() === matName.toLowerCase();
+          if (!matches) return m;
+          return {
+            ...m,
+            stockQty: Math.max(0, Math.round((m.stockQty - matQty) * 100) / 100),
+            updatedAt: new Date().toISOString()
+          };
+        });
+      }
+
+      // Mark linked task completed & reference this Job Work if created from a task
+      let nextTasks = store.tasks || [];
+      let updatedLinkedTask: TaskItem | null = null;
+      if (linkedTaskId) {
+        const targetTask = tasks.find(t => t.id === linkedTaskId);
+        if (targetTask) {
+          updatedLinkedTask = {
+            ...targetTask,
+            status: 'Completed' as TaskStatus,
+            linkedJobWorkId: newId,
+            updatedAt: new Date().toISOString()
+          };
+          const existsInStore = nextTasks.some(t => t.id === linkedTaskId);
+          nextTasks = existsInStore
+            ? nextTasks.map(t => (t.id === linkedTaskId ? updatedLinkedTask! : t))
+            : [updatedLinkedTask, ...nextTasks];
+        }
+      }
+
+      if (updatedLinkedTask) {
+        setGoogleTasks(prev =>
+          prev.some(t => t.id === updatedLinkedTask!.id)
+            ? prev.map(t => (t.id === updatedLinkedTask!.id ? updatedLinkedTask! : t))
+            : prev
+        );
+      }
+
+      const storePromise = Promise.resolve(
+        onUpdateStore(
+          {
+            ...store,
+            createdSheet3: [newRec, ...store.createdSheet3],
+            materials: nextMaterials,
+            tasks: nextTasks,
+            auditLog: [
+              {
+                id: `aud-${Date.now()}`,
+                sheetType: 'sheet3' as const,
+                action: 'create' as const,
+                recordId: newId,
+                summary: `${newRec.worker} · ${newRec.site} (${newRec.jobType})`,
+                amount: total,
+                isoDate: newRec.isoDate,
+                timestamp: new Date().toISOString()
+              },
+              ...store.auditLog
+            ].slice(0, 250)
+          },
+          { skipAutoSync: true }
+        )
+      );
+
+      const [, sheetRes] = await Promise.all([
+        storePromise,
+        persistJobWorkToGoogleSheet(newRec, 'append'),
+        updatedLinkedTask ? persistTaskToGoogleSheet(updatedLinkedTask, 'update').catch(() => {}) : Promise.resolve()
+      ]);
+      if (sheetRes.synced) {
+        setGoogleJobWorks(prev => [newRec, ...prev]);
+        showSuccess(`Saved Job Work "${newRec.jobType}" for ${newRec.site} to the job work page in Google Sheet.`);
+      } else {
+        showWarn(
+          `Saved Job Work "${newRec.jobType}" locally. Click "Connect Google Sheet" (or update Code.gs) to save directly to the job work page in Google Sheet.`
+        );
+      }
+      resetJobWorkForm();
+    } finally {
+      setIsSavingJobWork(false);
+    }
+  };
+
+  const handleEditJobWork = (r: JobWorkRecord) => {
+    setEditingJobId(r.id);
+    setLinkedTaskId(null);
+    setJwDate(r.isoDate || getTodayIso());
+    setJwSite(r.site || '');
+    setJwJobType(r.jobType || 'Job Work');
+    setJwWorker(r.worker || '');
+    setJwMonitoringStaff(r.monitoringStaff || '');
+    setJwAccountingStaff(r.accountingStaff || '');
+    const matchedMat = materials.find(
+      m => m.name.trim().toLowerCase() === (r.materialUsed || '').trim().toLowerCase()
+    );
+    setJwMaterialId(matchedMat?.id || '');
+    setJwMaterialUsed(r.materialUsed || '');
+    setJwMaterialQty(r.materialQty ? String(r.materialQty) : '');
+    setJwMaterialCost(r.materialCost ? String(r.materialCost) : '');
+    setJwUnitsDone(r.unitsDone ? String(r.unitsDone) : '');
+    setJwUnitType(r.unitType || 'Trees');
+    setJwLaborCost(r.laborCost ? String(r.laborCost) : '');
+    setJwOtherExp(r.otherExp ? String(r.otherExp) : '');
+    setJwStatus(r.status || 'Completed');
+    setJwRemarks(r.remarks || '');
+  };
+
+  const handleDeleteJobWork = async (r: JobWorkRecord) => {
+    setDeletedJobWorkIds(prev => {
+      const next = new Set(prev);
+      next.add(r.id);
+      return next;
+    });
+    const isCreated = store.createdSheet3.some(c => c.id === r.id);
+    const nextCreated = isCreated
+      ? store.createdSheet3.filter(c => c.id !== r.id)
+      : store.createdSheet3;
+    const nextDeleted = Array.from(new Set([...store.deletedSheet3Ids, r.id]));
+    const nextEdited = { ...store.editedSheet3 };
+    delete nextEdited[r.id];
+
+    setGoogleJobWorks(prev => prev.filter(g => g.id !== r.id));
+    if (editingJobId === r.id) resetJobWorkForm();
+    const storePromise = Promise.resolve(
+      onUpdateStore(
+        {
+          ...store,
+          createdSheet3: nextCreated,
+          editedSheet3: nextEdited,
+          deletedSheet3Ids: nextDeleted,
+          auditLog: [
+            {
+              id: `aud-${Date.now()}`,
+              sheetType: 'sheet3' as const,
+              action: 'delete' as const,
+              recordId: r.id,
+              summary: `${r.worker} · ${r.site} (${r.jobType})`,
+              amount: r.totalAmount || 0,
+              isoDate: r.isoDate || getTodayIso(),
+              timestamp: new Date().toISOString()
+            },
+            ...store.auditLog
+          ].slice(0, 250)
+        },
+        { skipAutoSync: true }
+      )
+    );
+    const sheetPromise = (accessToken
+      ? deleteJobWorkFromJobWorkSheet(accessToken, r.id, spreadsheetId)
+      : syncWithAppsScript({ action: 'delete', sheet: 'jobWork', id: r.id })
+    ).catch(err => {
+      console.warn('Could not delete job work from Google Sheet:', err);
+    });
+    await Promise.all([storePromise, sheetPromise]);
+    showSuccess('Job work entry removed.');
+  };
+
+  const filteredJobWorks = useMemo(() => {
+    const q = jwSearch.trim().toLowerCase();
+    return [...mergedJobWorkRecords]
+      .sort((a, b) => (b.isoDate || '').localeCompare(a.isoDate || ''))
+      .filter(r => {
+        if (jwStatusFilter !== 'ALL' && r.status !== jwStatusFilter) return false;
+        if (!q) return true;
+        return (
+          (r.site || '').toLowerCase().includes(q) ||
+          (r.worker || '').toLowerCase().includes(q) ||
+          (r.monitoringStaff || '').toLowerCase().includes(q) ||
+          (r.accountingStaff || '').toLowerCase().includes(q) ||
+          (r.jobType || '').toLowerCase().includes(q) ||
+          (r.materialUsed || '').toLowerCase().includes(q) ||
+          (r.remarks || '').toLowerCase().includes(q)
+        );
+      });
+  }, [mergedJobWorkRecords, jwSearch, jwStatusFilter]);
+
+  // ==================== 3. MATERIALS STATE & HANDLERS ====================
+  const [editingMaterialId, setEditingMaterialId] = useState<string | null>(null);
+  const [matName, setMatName] = useState('');
+  const [matCategory, setMatCategory] = useState(MATERIAL_CATEGORIES[0]);
+  const [matUnit, setMatUnit] = useState(MATERIAL_UNITS[0]);
+  const [matStockQty, setMatStockQty] = useState('');
+  const [matReorderLevel, setMatReorderLevel] = useState('5');
+  const [matUnitCost, setMatUnitCost] = useState('');
+  const [matSupplier, setMatSupplier] = useState('');
+  const [matNotes, setMatNotes] = useState('');
+  const [matSearch, setMatSearch] = useState('');
+  const [matCategoryFilter, setMatCategoryFilter] = useState('ALL');
+
+  const resetMaterialForm = () => {
+    setEditingMaterialId(null);
+    setMatName('');
+    setMatCategory(MATERIAL_CATEGORIES[0]);
+    setMatUnit(MATERIAL_UNITS[0]);
+    setMatStockQty('');
+    setMatReorderLevel('5');
+    setMatUnitCost('');
+    setMatSupplier('');
+    setMatNotes('');
+  };
+
+  const handleSaveMaterial = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!matName.trim()) {
+      showError('Please enter a material name.');
+      return;
+    }
+
+    const stock = parseFloat(matStockQty) || 0;
+    const reorder = parseFloat(matReorderLevel) || 0;
+    const unitCost = parseFloat(matUnitCost) || 0;
+    const nowIso = new Date().toISOString();
+
+    if (editingMaterialId) {
+      const nextMaterials = materials.map(m =>
+        m.id === editingMaterialId
+          ? {
+              ...m,
+              name: matName.trim(),
+              category: matCategory,
+              unit: matUnit,
+              stockQty: stock,
+              reorderLevel: reorder,
+              unitCost,
+              supplier: matSupplier.trim(),
+              notes: matNotes.trim(),
+              updatedAt: nowIso
+            }
+          : m
+      );
+      await onUpdateStore({ ...store, materials: nextMaterials });
+      showSuccess(`Updated material "${matName.trim()}".`);
+      resetMaterialForm();
+      return;
+    }
+
+    const duplicate = materials.find(
+      m => m.name.trim().toLowerCase() === matName.trim().toLowerCase()
+    );
+    if (duplicate) {
+      showError(`Material "${duplicate.name}" already exists. Edit it to update stock or cost.`);
+      return;
+    }
+
+    const newMat: MaterialItem = {
+      id: `mat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: matName.trim(),
+      category: matCategory,
+      unit: matUnit,
+      stockQty: stock,
+      reorderLevel: reorder,
+      unitCost,
+      supplier: matSupplier.trim(),
+      notes: matNotes.trim(),
+      createdAt: nowIso
+    };
+
+    const [, sheetRes] = await Promise.all([
+      Promise.resolve(onUpdateStore({ ...store, materials: [newMat, ...materials] }, { skipAutoSync: true })),
+      persistMaterialToMaterialsSheet(newMat)
+    ]);
+    if (sheetRes.synced) {
+      setGoogleMaterials(prev => [newMat, ...prev]);
+      showSuccess(`Added material "${newMat.name}" and saved to MATERIALS sheet.`);
+    } else {
+      showWarn(
+        `Added material "${newMat.name}" locally. Click "Connect Google Sheet" (or update Code.gs) to save directly to MATERIALS sheet.`
+      );
+    }
+    resetMaterialForm();
+  };
+
+  const handleEditMaterial = (m: MaterialItem) => {
+    setEditingMaterialId(m.id);
+    setMatName(m.name);
+    setMatCategory(m.category || MATERIAL_CATEGORIES[0]);
+    setMatUnit(m.unit || MATERIAL_UNITS[0]);
+    setMatStockQty(String(m.stockQty ?? 0));
+    setMatReorderLevel(String(m.reorderLevel ?? 0));
+    setMatUnitCost(String(m.unitCost ?? 0));
+    setMatSupplier(m.supplier || '');
+    setMatNotes(m.notes || '');
+  };
+
+  const handleAdjustStock = async (matId: string, delta: number) => {
+    const nextMaterials = materials.map(m => {
+      if (m.id !== matId) return m;
+      return {
+        ...m,
+        stockQty: Math.max(0, Math.round((m.stockQty + delta) * 100) / 100),
+        updatedAt: new Date().toISOString()
+      };
+    });
+    await onUpdateStore({ ...store, materials: nextMaterials });
+  };
+
+  const handleDeleteMaterial = async (matId: string) => {
+    const nextMaterials = materials.filter(m => m.id !== matId);
+    await onUpdateStore({ ...store, materials: nextMaterials });
+    if (editingMaterialId === matId) resetMaterialForm();
+    showSuccess('Material deleted.');
+  };
+
+  // Usage totals from Job Works mapped to each material name
+  const materialUsageMap = useMemo(() => {
+    const map = new Map<string, { usedQty: number; totalSpend: number; jobCount: number }>();
+    mergedJobWorkRecords.forEach(r => {
+      const nameKey = (r.materialUsed || '').trim().toLowerCase();
+      if (!nameKey) return;
+      const cur = map.get(nameKey) || { usedQty: 0, totalSpend: 0, jobCount: 0 };
+      cur.usedQty += Number(r.materialQty) || 0;
+      cur.totalSpend += Number(r.materialCost) || 0;
+      cur.jobCount += 1;
+      map.set(nameKey, cur);
+    });
+    return map;
+  }, [mergedJobWorkRecords]);
+
+  const filteredMaterials = useMemo(() => {
+    const q = matSearch.trim().toLowerCase();
+    return materials.filter(m => {
+      if (matCategoryFilter !== 'ALL' && m.category !== matCategoryFilter) return false;
+      if (!q) return true;
+      return (
+        m.name.toLowerCase().includes(q) ||
+        (m.category || '').toLowerCase().includes(q) ||
+        (m.supplier || '').toLowerCase().includes(q)
+      );
+    });
+  }, [materials, matSearch, matCategoryFilter]);
+
+  // ==================== 4. PURCHASE (MATERIALS) STATE & HANDLERS ====================
+  const [editingPurchaseId, setEditingPurchaseId] = useState<string | null>(null);
+  const [purDate, setPurDate] = useState(getTodayIso);
+  const [purMaterialId, setPurMaterialId] = useState('');
+  const [purMaterialName, setPurMaterialName] = useState('');
+  const [purCategory, setPurCategory] = useState(MATERIAL_CATEGORIES[0]);
+  const [purUnit, setPurUnit] = useState(MATERIAL_UNITS[0]);
+  const [purQty, setPurQty] = useState('');
+  const [purUnitCost, setPurUnitCost] = useState('');
+  const [purTotalCost, setPurTotalCost] = useState('');
+  const [purSupplier, setPurSupplier] = useState('');
+  const [purInvoiceNo, setPurInvoiceNo] = useState('');
+  const [purSite, setPurSite] = useState('');
+  const [purPaymentMode, setPurPaymentMode] = useState<'Cash' | 'UPI' | 'Bank Transfer' | 'Credit'>('Cash');
+  const [purStatus, setPurStatus] = useState<MaterialPurchaseStatus>('Received');
+  const [purAddToStock, setPurAddToStock] = useState<boolean>(true);
+  const [purNotes, setPurNotes] = useState('');
+
+  const [purSearch, setPurSearch] = useState('');
+  const [purStatusFilter, setPurStatusFilter] = useState<'ALL' | MaterialPurchaseStatus>('ALL');
+
+  const resetPurchaseForm = () => {
+    setEditingPurchaseId(null);
+    setPurDate(getTodayIso());
+    setPurMaterialId('');
+    setPurMaterialName('');
+    setPurCategory(MATERIAL_CATEGORIES[0]);
+    setPurUnit(MATERIAL_UNITS[0]);
+    setPurQty('');
+    setPurUnitCost('');
+    setPurTotalCost('');
+    setPurSupplier('');
+    setPurInvoiceNo('');
+    setPurSite('');
+    setPurPaymentMode('Cash');
+    setPurStatus('Received');
+    setPurAddToStock(true);
+    setPurNotes('');
+  };
+
+  const handleSelectPurchaseMaterial = (matId: string) => {
+    setPurMaterialId(matId);
+    const mat = materials.find(m => m.id === matId);
+    if (!mat) return;
+    setPurMaterialName(mat.name);
+    setPurCategory(mat.category || MATERIAL_CATEGORIES[0]);
+    setPurUnit(mat.unit || MATERIAL_UNITS[0]);
+    setPurSupplier(mat.supplier || '');
+    if (mat.unitCost > 0) {
+      setPurUnitCost(String(mat.unitCost));
+      const qty = parseFloat(purQty) || 0;
+      if (qty > 0) {
+        setPurTotalCost(String(Math.round(qty * mat.unitCost * 100) / 100));
+      }
+    }
+  };
+
+  const handlePurQtyOrUnitCostChange = (nextQtyStr: string, nextUnitCostStr: string) => {
+    setPurQty(nextQtyStr);
+    setPurUnitCost(nextUnitCostStr);
+    const q = parseFloat(nextQtyStr) || 0;
+    const uc = parseFloat(nextUnitCostStr) || 0;
+    if (q > 0 && uc > 0) {
+      setPurTotalCost(String(Math.round(q * uc * 100) / 100));
+    }
+  };
+
+  const handleStartRestockPurchase = (mat: MaterialItem) => {
+    setEditingPurchaseId(null);
+    setPurDate(getTodayIso());
+    setPurMaterialId(mat.id);
+    setPurMaterialName(mat.name);
+    setPurCategory(mat.category || MATERIAL_CATEGORIES[0]);
+    setPurUnit(mat.unit || MATERIAL_UNITS[0]);
+    setPurSupplier(mat.supplier || '');
+    setPurUnitCost(mat.unitCost > 0 ? String(mat.unitCost) : '');
+    const suggestedQty = Math.max(1, Math.ceil((mat.reorderLevel || 5) * 2 - mat.stockQty));
+    setPurQty(String(suggestedQty));
+    setPurTotalCost(
+      mat.unitCost > 0 ? String(Math.round(suggestedQty * mat.unitCost * 100) / 100) : ''
+    );
+    setPurStatus('Received');
+    setPurAddToStock(true);
+    setActiveSubTab('purchase');
+  };
+
+  const applyMaterialStockIncrement = (
+    currentMaterials: MaterialItem[],
+    rec: {
+      materialId?: string;
+      materialName: string;
+      category: string;
+      unit: string;
+      quantity: number;
+      unitCost: number;
+      supplier: string;
+    },
+    deltaSign: 1 | -1
+  ): { nextMaterials: MaterialItem[]; resolvedMaterialId: string } => {
+    const nowIso = new Date().toISOString();
+    const targetKey = rec.materialName.trim().toLowerCase();
+    const matched = currentMaterials.find(m =>
+      rec.materialId ? m.id === rec.materialId : m.name.trim().toLowerCase() === targetKey
+    );
+
+    if (matched) {
+      const nextMaterials = currentMaterials.map(m => {
+        if (m.id !== matched.id) return m;
+        const nextQty = Math.max(
+          0,
+          Math.round((m.stockQty + deltaSign * rec.quantity) * 100) / 100
+        );
+        return {
+          ...m,
+          stockQty: nextQty,
+          unitCost: deltaSign > 0 && rec.unitCost > 0 ? rec.unitCost : m.unitCost,
+          supplier: deltaSign > 0 && rec.supplier ? rec.supplier : m.supplier,
+          updatedAt: nowIso
+        };
+      });
+      return { nextMaterials, resolvedMaterialId: matched.id };
+    }
+
+    if (deltaSign > 0) {
+      const newMatId = `mat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const createdMat: MaterialItem = {
+        id: newMatId,
+        name: rec.materialName.trim(),
+        category: rec.category || MATERIAL_CATEGORIES[0],
+        unit: rec.unit || MATERIAL_UNITS[0],
+        stockQty: Math.max(0, rec.quantity),
+        reorderLevel: 5,
+        unitCost: rec.unitCost,
+        supplier: rec.supplier,
+        notes: 'Added from Material Purchase',
+        createdAt: nowIso
+      };
+      return { nextMaterials: [createdMat, ...currentMaterials], resolvedMaterialId: newMatId };
+    }
+
+    return { nextMaterials: currentMaterials, resolvedMaterialId: rec.materialId || '' };
+  };
+
+  const handleSavePurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = purMaterialName.trim();
+    if (!cleanName || !purDate) {
+      showError('Purchase date and material name are required.');
+      return;
+    }
+
+    const qty = parseFloat(purQty) || 0;
+    if (qty <= 0) {
+      showError('Please enter a purchased quantity greater than 0.');
+      return;
+    }
+
+    const rawUnitCost = parseFloat(purUnitCost) || 0;
+    const rawTotal = parseFloat(purTotalCost) || 0;
+    const totalCost =
+      rawTotal > 0 ? Math.round(rawTotal * 100) / 100 : Math.round(qty * rawUnitCost * 100) / 100;
+    const unitCost =
+      rawUnitCost > 0 ? rawUnitCost : qty > 0 ? Math.round((totalCost / qty) * 100) / 100 : 0;
+    const nowIso = new Date().toISOString();
+
+    if (editingPurchaseId) {
+      const existing = materialPurchases.find(p => p.id === editingPurchaseId);
+      let nextMaterials = materials;
+      let resolvedMatId = purMaterialId || existing?.materialId || '';
+
+      // Reverse previous synced stock if it had synced
+      if (existing?.stockSynced) {
+        const rev = applyMaterialStockIncrement(
+          nextMaterials,
+          {
+            materialId: existing.materialId,
+            materialName: existing.materialName,
+            category: existing.category,
+            unit: existing.unit,
+            quantity: existing.quantity,
+            unitCost: existing.unitCost,
+            supplier: existing.supplier
+          },
+          -1
+        );
+        nextMaterials = rev.nextMaterials;
+      }
+
+      const shouldSyncNow = purStatus === 'Received' && (purAddToStock || Boolean(existing?.stockSynced));
+      if (shouldSyncNow) {
+        const applied = applyMaterialStockIncrement(
+          nextMaterials,
+          {
+            materialId: resolvedMatId || undefined,
+            materialName: cleanName,
+            category: purCategory,
+            unit: purUnit,
+            quantity: qty,
+            unitCost,
+            supplier: purSupplier.trim()
+          },
+          1
+        );
+        nextMaterials = applied.nextMaterials;
+        resolvedMatId = applied.resolvedMaterialId;
+      }
+
+      const nextPurchases = materialPurchases.map(p =>
+        p.id === editingPurchaseId
+          ? {
+              ...p,
+              date: formatIsoToDisplayDashDate(purDate),
+              isoDate: purDate,
+              materialId: resolvedMatId,
+              materialName: cleanName,
+              category: purCategory,
+              quantity: qty,
+              unit: purUnit,
+              unitCost,
+              totalCost,
+              supplier: purSupplier.trim(),
+              invoiceNo: purInvoiceNo.trim(),
+              site: purSite.trim(),
+              paymentMode: purPaymentMode,
+              status: purStatus,
+              notes: purNotes.trim(),
+              stockSynced: shouldSyncNow,
+              updatedAt: nowIso
+            }
+          : p
+      );
+
+      await onUpdateStore({
+        ...store,
+        materials: nextMaterials,
+        materialPurchases: nextPurchases
+      });
+      showSuccess(`Updated purchase for "${cleanName}".`);
+      resetPurchaseForm();
+      return;
+    }
+
+    let nextMaterials = materials;
+    let resolvedMatId = purMaterialId;
+    const shouldSyncStock = purStatus === 'Received' && purAddToStock;
+
+    if (shouldSyncStock) {
+      const applied = applyMaterialStockIncrement(
+        nextMaterials,
+        {
+          materialId: purMaterialId || undefined,
+          materialName: cleanName,
+          category: purCategory,
+          unit: purUnit,
+          quantity: qty,
+          unitCost,
+          supplier: purSupplier.trim()
+        },
+        1
+      );
+      nextMaterials = applied.nextMaterials;
+      resolvedMatId = applied.resolvedMaterialId;
+    }
+
+    const newPurchase: MaterialPurchaseRecord = {
+      id: `pur-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      date: formatIsoToDisplayDashDate(purDate),
+      isoDate: purDate,
+      materialId: resolvedMatId,
+      materialName: cleanName,
+      category: purCategory,
+      quantity: qty,
+      unit: purUnit,
+      unitCost,
+      totalCost,
+      supplier: purSupplier.trim(),
+      invoiceNo: purInvoiceNo.trim(),
+      site: purSite.trim(),
+      paymentMode: purPaymentMode,
+      status: purStatus,
+      notes: purNotes.trim(),
+      stockSynced: shouldSyncStock,
+      createdAt: nowIso
+    };
+
+    await onUpdateStore({
+      ...store,
+      materials: nextMaterials,
+      materialPurchases: [newPurchase, ...materialPurchases]
+    });
+    showSuccess(
+      shouldSyncStock
+        ? `Recorded purchase of ${formatNumber(qty)} ${purUnit} ${cleanName} and updated Materials stock.`
+        : `Recorded purchase order for ${formatNumber(qty)} ${purUnit} ${cleanName}.`
+    );
+    resetPurchaseForm();
+  };
+
+  const handleEditPurchase = (p: MaterialPurchaseRecord) => {
+    setEditingPurchaseId(p.id);
+    setPurDate(p.isoDate || getTodayIso());
+    setPurMaterialId(p.materialId || '');
+    setPurMaterialName(p.materialName);
+    setPurCategory(p.category || MATERIAL_CATEGORIES[0]);
+    setPurUnit(p.unit || MATERIAL_UNITS[0]);
+    setPurQty(String(p.quantity));
+    setPurUnitCost(p.unitCost ? String(p.unitCost) : '');
+    setPurTotalCost(p.totalCost ? String(p.totalCost) : '');
+    setPurSupplier(p.supplier || '');
+    setPurInvoiceNo(p.invoiceNo || '');
+    setPurSite(p.site || '');
+    setPurPaymentMode(p.paymentMode || 'Cash');
+    setPurStatus(p.status || 'Received');
+    setPurAddToStock(p.stockSynced !== undefined ? p.stockSynced : true);
+    setPurNotes(p.notes || '');
+  };
+
+  const handleMarkPurchaseReceived = async (p: MaterialPurchaseRecord) => {
+    if (p.status === 'Received' && p.stockSynced) return;
+    const nowIso = new Date().toISOString();
+    let nextMaterials = materials;
+    let resolvedMatId = p.materialId;
+
+    if (!p.stockSynced) {
+      const applied = applyMaterialStockIncrement(
+        materials,
+        {
+          materialId: p.materialId || undefined,
+          materialName: p.materialName,
+          category: p.category,
+          unit: p.unit,
+          quantity: p.quantity,
+          unitCost: p.unitCost,
+          supplier: p.supplier
+        },
+        1
+      );
+      nextMaterials = applied.nextMaterials;
+      resolvedMatId = applied.resolvedMaterialId;
+    }
+
+    const nextPurchases = materialPurchases.map(item =>
+      item.id === p.id
+        ? {
+            ...item,
+            status: 'Received' as MaterialPurchaseStatus,
+            materialId: resolvedMatId,
+            stockSynced: true,
+            updatedAt: nowIso
+          }
+        : item
+    );
+
+    await onUpdateStore({
+      ...store,
+      materials: nextMaterials,
+      materialPurchases: nextPurchases
+    });
+    showSuccess(`Marked "${p.materialName}" received and added ${formatNumber(p.quantity)} ${p.unit} to stock.`);
+  };
+
+  const handleDeletePurchase = async (p: MaterialPurchaseRecord) => {
+    let nextMaterials = materials;
+    if (p.stockSynced) {
+      const rev = applyMaterialStockIncrement(
+        materials,
+        {
+          materialId: p.materialId,
+          materialName: p.materialName,
+          category: p.category,
+          unit: p.unit,
+          quantity: p.quantity,
+          unitCost: p.unitCost,
+          supplier: p.supplier
+        },
+        -1
+      );
+      nextMaterials = rev.nextMaterials;
+    }
+
+    await onUpdateStore({
+      ...store,
+      materials: nextMaterials,
+      materialPurchases: materialPurchases.filter(item => item.id !== p.id)
+    });
+    if (editingPurchaseId === p.id) resetPurchaseForm();
+    showSuccess(
+      p.stockSynced
+        ? `Deleted purchase and adjusted "${p.materialName}" stock.`
+        : 'Purchase entry deleted.'
+    );
+  };
+
+  const filteredPurchases = useMemo(() => {
+    const q = purSearch.trim().toLowerCase();
+    return [...materialPurchases]
+      .sort((a, b) => (b.isoDate || '').localeCompare(a.isoDate || ''))
+      .filter(p => {
+        if (purStatusFilter !== 'ALL' && p.status !== purStatusFilter) return false;
+        if (!q) return true;
+        return (
+          p.materialName.toLowerCase().includes(q) ||
+          (p.supplier || '').toLowerCase().includes(q) ||
+          (p.invoiceNo || '').toLowerCase().includes(q) ||
+          (p.site || '').toLowerCase().includes(q) ||
+          p.category.toLowerCase().includes(q)
+        );
+      });
+  }, [materialPurchases, purSearch, purStatusFilter]);
+
+  const lowStockMaterials = useMemo(
+    () => materials.filter(m => m.stockQty <= m.reorderLevel),
+    [materials]
+  );
+
+  // ==================== KPI SUMMARY METRICS ====================
+  const kpis = useMemo(() => {
+    const openTasks = tasks.filter(t => t.status !== 'Completed').length;
+    const completedTasks = tasks.filter(t => t.status === 'Completed').length;
+    const lowStockCount = lowStockMaterials.length;
+    const inventoryValue = materials.reduce((sum, m) => sum + m.stockQty * m.unitCost, 0);
+    const totalJobWorkAmount = mergedJobWorkRecords.reduce((sum, r) => sum + (Number(r.totalAmount) || 0), 0);
+    const totalPurchaseSpend = materialPurchases.reduce((sum, p) => sum + (Number(p.totalCost) || 0), 0);
+    const orderedCount = materialPurchases.filter(p => p.status === 'Ordered').length;
+    return {
+      totalTasks: tasks.length,
+      openTasks,
+      completedTasks,
+      totalJobs: mergedJobWorkRecords.length,
+      totalJobWorkAmount,
+      totalMaterials: materials.length,
+      lowStockCount,
+      inventoryValue,
+      totalPurchases: materialPurchases.length,
+      totalPurchaseSpend,
+      orderedCount
+    };
+  }, [tasks, materials, lowStockMaterials.length, mergedJobWorkRecords, materialPurchases]);
+
+  const handleExportCurrentTabCsv = () => {
+    if (activeSubTab === 'create_task') {
+      exportToCSV(
+        filteredTasks.map(t => ({
+          'Task Title': t.title,
+          'Assigned To': t.assignee,
+          Priority: t.priority,
+          Status: t.status,
+          'Due Date': formatDDMMYY(t.dueDate),
+          Notes: t.notes || '',
+          'Reply Note': t.replyNote || ''
+        })),
+        `estate_tasks_${getTodayIso()}.csv`
+      );
+      return;
+    }
+
+    if (activeSubTab === 'create_job_work') {
+      exportToCSV(
+        filteredJobWorks.map(j => ({
+          Date: j.date || formatDDMMYY(j.isoDate),
+          'Site // Block': j.site,
+          'Job Type': j.jobType,
+          Worker: j.worker,
+          'Monitoring Staff': j.monitoringStaff || '',
+          'Accounting Staff': j.accountingStaff || '',
+          'Material Used': j.materialUsed || '',
+          'Material Qty': j.materialQty || 0,
+          'Material Cost (INR)': j.materialCost || 0,
+          'Units Done': j.unitsDone || 0,
+          'Unit Type': j.unitType || '',
+          'Labour Cost (INR)': j.laborCost || 0,
+          'Other Exp (INR)': j.otherExp || 0,
+          'Total Amount (INR)': j.totalAmount || 0,
+          Status: j.status,
+          Remarks: j.remarks || ''
+        })),
+        `job_works_ledger_${getTodayIso()}.csv`
+      );
+      return;
+    }
+
+    if (activeSubTab === 'purchase') {
+      exportToCSV(
+        filteredPurchases.map(p => ({
+          Date: p.date || formatDDMMYY(p.isoDate),
+          'Material Name': p.materialName,
+          Category: p.category,
+          Quantity: p.quantity,
+          Unit: p.unit,
+          'Unit Cost (INR)': p.unitCost,
+          'Total Cost (INR)': p.totalCost,
+          Supplier: p.supplier || '',
+          'Invoice No': p.invoiceNo || '',
+          'Site / Store': p.site || '',
+          'Payment Mode': p.paymentMode,
+          Status: p.status,
+          Notes: p.notes || ''
+        })),
+        `material_purchases_${getTodayIso()}.csv`
+      );
+      return;
+    }
+
+    exportToCSV(
+      filteredMaterials.map(m => {
+        const usage = materialUsageMap.get(m.name.trim().toLowerCase());
+        return {
+          'Material Name': m.name,
+          Category: m.category,
+          Unit: m.unit,
+          'Stock Qty': m.stockQty,
+          'Reorder Level': m.reorderLevel,
+          'Unit Cost (INR)': m.unitCost,
+          'Stock Value (INR)': Math.round(m.stockQty * m.unitCost * 100) / 100,
+          'Used in Job Works Qty': usage?.usedQty || 0,
+          Supplier: m.supplier || '',
+          Notes: m.notes || ''
+        };
+      }),
+      `materials_inventory_${getTodayIso()}.csv`
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Shared Datalists */}
+      <datalist id="tm-sites-list">
+        {sitePageOptions.map(s => (
+          <option key={s} value={s} />
+        ))}
+      </datalist>
+      <datalist id="tm-workers-list">
+        {workerOptions.map(w => (
+          <option key={w} value={w} />
+        ))}
+      </datalist>
+      <datalist id="tm-materials-list">
+        {materials.map(m => (
+          <option key={m.id} value={m.name} />
+        ))}
+      </datalist>
+
+      {/* Workspace Header & Sub-Navigation */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-lg bg-blue-600/10 text-blue-700 flex items-center justify-center shrink-0">
+            <ClipboardList className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="text-lg font-bold text-slate-900">Task Management</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Plan estate tasks, log job works to the job work sheet, and track field materials &amp; stock levels in one place.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* 4-Tab Switcher: Create Task | Create Job Work | Materials | Purchase */}
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200">
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('create_task')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                activeSubTab === 'create_task'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ClipboardList className="w-3.5 h-3.5" />
+              <span>Create Task</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveSubTab('create_job_work');
+                if (!isLoadingMasters) {
+                  void refreshMasterLists();
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                activeSubTab === 'create_job_work'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Briefcase className="w-3.5 h-3.5" />
+              <span>Create Job Work</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('materials')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                activeSubTab === 'materials'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Package className="w-3.5 h-3.5" />
+              <span>Materials</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('purchase')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                activeSubTab === 'purchase'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ShoppingCart className="w-3.5 h-3.5" />
+              <span>Purchase</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => (accessToken ? void handleSyncAllTasksToSheet() : void handleConnectGoogleSheet())}
+            disabled={isSyncingTasks}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+              accessToken
+                ? 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800'
+                : 'border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700'
+            }`}
+            title={
+              accessToken
+                ? 'Sync Task Management tasks with Google Sheet'
+                : 'Sign in with Google to save tasks directly to Task Management Google Sheet'
+            }
+          >
+            <FileSpreadsheet className={`w-3.5 h-3.5 ${isSyncingTasks ? 'animate-pulse' : ''}`} />
+            <span>
+              {isSyncingTasks
+                ? 'Syncing...'
+                : accessToken
+                ? 'Sync Tasks to Sheet'
+                : 'Connect Google Sheet'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void refreshMasterLists()}
+            disabled={isLoadingMasters}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+            title="Refresh Sites, Office Staff & Tasks from Google Sheet"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMasters ? 'animate-spin text-blue-600' : 'text-slate-500'}`} />
+            <span>Sync Lists</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportCurrentTabCsv}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5 text-slate-500" />
+            <span>Export CSV</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Feedback Banner */}
+      {banner && (
+        <div
+          className={`px-4 py-3 rounded-xl border text-xs font-medium flex items-center justify-between gap-3 ${
+            banner.tone === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : banner.tone === 'warn'
+              ? 'bg-amber-50 border-amber-200 text-amber-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {banner.tone === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+            ) : (
+              <AlertTriangle
+                className={`w-4 h-4 shrink-0 ${banner.tone === 'warn' ? 'text-amber-600' : 'text-rose-600'}`}
+              />
+            )}
+            <span>{banner.text}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {banner.tone === 'warn' && !accessToken && (
+              <button
+                type="button"
+                onClick={() => void handleConnectGoogleSheet()}
+                disabled={isSyncingTasks}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold whitespace-nowrap disabled:opacity-50"
+              >
+                <FileSpreadsheet className="w-3 h-3" />
+                <span>{isSyncingTasks ? 'Syncing...' : 'Connect Google Sheet'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setBanner(null)}
+              className="text-slate-500 hover:text-slate-800 p-0.5"
+              aria-label="Dismiss notification"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 4-Column KPI Summary Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="text-xs font-medium text-slate-500">Active Tasks</div>
+          <div className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">{kpis.openTasks}</div>
+          <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+            {kpis.completedTasks} completed · {kpis.totalTasks} total
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="text-xs font-medium text-slate-500">Job Works Logged</div>
+          <div className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">{kpis.totalJobs}</div>
+          <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+            Total value {formatCurrency(kpis.totalJobWorkAmount)}
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="text-xs font-medium text-slate-500">Materials Catalog</div>
+          <div className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">{kpis.totalMaterials}</div>
+          <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+            {kpis.lowStockCount > 0 ? `${kpis.lowStockCount} at or below reorder level` : 'All tracked items stocked'}
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="text-xs font-medium text-slate-500">
+            {activeSubTab === 'purchase' ? 'Material Purchases' : 'Stock Valuation'}
+          </div>
+          <div className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">
+            {activeSubTab === 'purchase'
+              ? formatCurrency(kpis.totalPurchaseSpend)
+              : formatCurrency(kpis.inventoryValue)}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+            {activeSubTab === 'purchase'
+              ? `${kpis.totalPurchases} orders · ${kpis.orderedCount} pending receipt`
+              : `${kpis.totalPurchases} purchases · ${formatCurrency(kpis.totalPurchaseSpend)}`}
+          </div>
+        </div>
+      </div>
+
+      {/* ==================== TAB 1: CREATE TASK ==================== */}
+      {activeSubTab === 'create_task' && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          {/* Task Form */}
+          <form
+            onSubmit={handleSaveTask}
+            className="xl:col-span-4 bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  {editingTaskId ? 'Edit Task' : 'Create Task'}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Saves to the Task Management page in Google Sheet
+                </p>
+              </div>
+              {editingTaskId && (
+                <button
+                  type="button"
+                  onClick={resetTaskForm}
+                  className="text-xs font-medium text-slate-500 hover:text-slate-800"
+                >
+                  Cancel Edit
+                </button>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Task Title *</label>
+              <input
+                type="text"
+                required
+                value={taskTitle}
+                onChange={e => setTaskTitle(e.target.value)}
+                placeholder="e.g. Pre-monsoon rainguard fixing"
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">Assign To</label>
+                  <button
+                    type="button"
+                    onClick={() => void refreshMasterLists()}
+                    disabled={isLoadingMasters}
+                    className="text-[11px] font-medium text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 whitespace-nowrap"
+                    title="Reload employee names from Office sheet"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isLoadingMasters ? 'animate-spin text-blue-600' : ''}`} />
+                    <span>Reload</span>
+                  </button>
+                </div>
+                <select
+                  value={taskAssignee}
+                  onChange={e => setTaskAssignee(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  <option value="">
+                    {isLoadingMasters && officeEmployeeOptions.length === 0
+                      ? 'Loading Office employees...'
+                      : officeEmployeeOptions.length > 0
+                      ? `Select employee (${officeEmployeeOptions.length})`
+                      : 'No employees in Office sheet'}
+                  </option>
+                  {taskAssignee &&
+                    taskAssignee !== 'Unassigned' &&
+                    !officeEmployeeOptions.some(n => n.toLowerCase() === taskAssignee.toLowerCase()) && (
+                      <option value={taskAssignee}>{taskAssignee}</option>
+                    )}
+                  {officeEmployeeOptions.map(name => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Due Date</label>
+                <input
+                  type="date"
+                  value={taskDueDate}
+                  onChange={e => setTaskDueDate(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Priority</label>
+                <select
+                  value={taskPriority}
+                  onChange={e => setTaskPriority(e.target.value as TaskPriority)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  <option value="Low">Low</option>
+                  <option value="Medium">Medium</option>
+                  <option value="High">High</option>
+                  <option value="Urgent">Urgent</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Status</label>
+                <select
+                  value={taskStatus}
+                  onChange={e => setTaskStatus(e.target.value as TaskStatus)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  <option value="Pending">Pending</option>
+                  <option value="In Progress">In Progress</option>
+                  <option value="Completed">Completed</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Instructions / Notes</label>
+              <textarea
+                rows={2}
+                value={taskNotes}
+                onChange={e => setTaskNotes(e.target.value)}
+                placeholder="Task instructions or work scope..."
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                {taskStatus === 'Completed' ? 'Reply Note (Completion Update)' : 'Reply Note'}
+              </label>
+              <textarea
+                rows={2}
+                value={taskReplyNote}
+                onChange={e => setTaskReplyNote(e.target.value)}
+                placeholder={
+                  taskStatus === 'Completed'
+                    ? 'Enter completion reply note...'
+                    : 'Add reply note or update...'
+                }
+                className={`w-full px-3 py-2 text-xs bg-white border rounded-lg focus:outline-none ${
+                  taskStatus === 'Completed'
+                    ? 'border-emerald-300 focus:border-emerald-600'
+                    : 'border-slate-200 focus:border-blue-500'
+                }`}
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={isSavingTask}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              <span>
+                {isSavingTask
+                  ? 'Saving to Task Management Sheet...'
+                  : editingTaskId
+                  ? 'Save Task Changes'
+                  : 'Create Task'}
+              </span>
+            </button>
+          </form>
+
+          {/* Task List */}
+          <div className="xl:col-span-8 bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Estate Task Queue</h3>
+                <p className="text-xs text-slate-500 tabular-nums">
+                  Showing {filteredTasks.length} of {tasks.length} tasks
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={taskSearch}
+                    onChange={e => setTaskSearch(e.target.value)}
+                    placeholder="Search tasks..."
+                    className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 w-44"
+                  />
+                </div>
+                <select
+                  value={taskStatusFilter}
+                  onChange={e => setTaskStatusFilter(e.target.value as 'ALL' | TaskStatus)}
+                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-500"
+                >
+                  <option value="ALL">All Statuses</option>
+                  <option value="Pending">Pending</option>
+                  <option value="In Progress">In Progress</option>
+                  <option value="Completed">Completed</option>
+                </select>
+                <select
+                  value={taskPriorityFilter}
+                  onChange={e => setTaskPriorityFilter(e.target.value as 'ALL' | TaskPriority)}
+                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-500"
+                >
+                  <option value="ALL">All Priorities</option>
+                  <option value="Urgent">Urgent</option>
+                  <option value="High">High</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Low">Low</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-700">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold">
+                  <tr>
+                    <th className="py-3 px-4">Task &amp; Details</th>
+                    <th className="py-3 px-3">Assigned To</th>
+                    <th className="py-3 px-3 whitespace-nowrap">Due Date</th>
+                    <th className="py-3 px-3">Priority</th>
+                    <th className="py-3 px-3">Status</th>
+                    <th className="py-3 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredTasks.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-12 px-4 text-center text-slate-500">
+                        {tasks.length === 0
+                          ? 'No tasks created yet. Use the form on the left to create your first estate task.'
+                          : 'No tasks match your current filters.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredTasks.map(t => (
+                      <tr key={t.id} className="hover:bg-slate-50 transition-colors">
+                        <td className="py-3 px-4">
+                          <div className="font-semibold text-slate-900">{t.title}</div>
+                          {t.notes && (
+                            <div className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">{t.notes}</div>
+                          )}
+                          {t.replyNote && inlineReplyTaskId !== t.id && (
+                            <div className="text-[11px] text-blue-700 mt-0.5 line-clamp-2">
+                              <span className="font-semibold">Reply Note:</span> {t.replyNote}
+                            </div>
+                          )}
+                          {t.status === 'Completed' && inlineReplyTaskId === t.id && (
+                            <div className="mt-2 flex flex-col sm:flex-row items-stretch sm:items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={inlineReplyText}
+                                onChange={e => setInlineReplyText(e.target.value)}
+                                placeholder="Enter reply note..."
+                                autoFocus
+                                onKeyDown={e => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleSaveInlineReply(t.id);
+                                  } else if (e.key === 'Escape') {
+                                    setInlineReplyTaskId(null);
+                                    setInlineReplyText('');
+                                  }
+                                }}
+                                className="flex-1 min-w-[180px] px-2.5 py-1 text-[11px] bg-white border border-emerald-300 rounded-md focus:outline-none focus:border-emerald-600"
+                              />
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSaveInlineReply(t.id)}
+                                  className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold whitespace-nowrap"
+                                >
+                                  Save Note
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setInlineReplyTaskId(null);
+                                    setInlineReplyText('');
+                                  }}
+                                  className="px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-[11px] font-medium whitespace-nowrap"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                          {t.status === 'Completed' && inlineReplyTaskId !== t.id && (
+                            <button
+                              type="button"
+                              onClick={() => handleStartInlineReply(t)}
+                              className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 hover:underline"
+                            >
+                              <MessageSquare className="w-3 h-3" />
+                              <span>{t.replyNote ? 'Edit Reply Note' : 'Add Reply Note'}</span>
+                            </button>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 font-medium text-slate-900">
+                          {t.assignee || 'Unassigned'}
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap tabular-nums text-slate-600">
+                          {formatDDMMYY(t.dueDate)}
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap">
+                          <span
+                            className={`font-semibold ${
+                              t.priority === 'Urgent'
+                                ? 'text-rose-700'
+                                : t.priority === 'High'
+                                ? 'text-amber-700'
+                                : t.priority === 'Medium'
+                                ? 'text-blue-700'
+                                : 'text-slate-500'
+                            }`}
+                          >
+                            {t.priority}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            {t.status === 'Completed' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            ) : (
+                              <Clock
+                                className={`w-3.5 h-3.5 shrink-0 ${
+                                  t.status === 'In Progress' ? 'text-blue-600' : 'text-amber-600'
+                                }`}
+                              />
+                            )}
+                            <select
+                              value={t.status}
+                              onChange={e => void handleChangeTaskStatus(t, e.target.value as TaskStatus)}
+                              aria-label={`Status for ${t.title}`}
+                              className={`px-2 py-1 text-xs font-semibold rounded-md border bg-white focus:outline-none cursor-pointer ${
+                                t.status === 'Completed'
+                                  ? 'text-emerald-700 border-emerald-200'
+                                  : t.status === 'In Progress'
+                                  ? 'text-blue-700 border-blue-200'
+                                  : 'text-amber-700 border-amber-200'
+                              }`}
+                            >
+                              <option value="Pending">Pending</option>
+                              <option value="In Progress">In Progress</option>
+                              <option value="Completed">Completed</option>
+                            </select>
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleEditTask(t)}
+                              className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+                              title="Edit task"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteTask(t.id)}
+                              className="p-1.5 rounded-md text-slate-500 hover:text-rose-700 hover:bg-rose-50"
+                              title="Delete task"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Reply Note Modal when Status is changed to Completed */}
+          {completingTask && (
+            <div
+              className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="complete-task-reply-title"
+            >
+              <form
+                onSubmit={handleConfirmCompleteTask}
+                className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-5 space-y-4 shadow-lg"
+              >
+                <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                  <div>
+                    <h3 id="complete-task-reply-title" className="text-sm font-bold text-slate-900">
+                      Complete Task &amp; Enter Reply Note
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {completingTask.title} · Assigned to {completingTask.assignee || 'Unassigned'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCompletingTask(null);
+                      setCompletingReplyNote('');
+                    }}
+                    className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+                    aria-label="Close completion dialog"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Reply Note
+                  </label>
+                  <textarea
+                    rows={3}
+                    autoFocus
+                    value={completingReplyNote}
+                    onChange={e => setCompletingReplyNote(e.target.value)}
+                    placeholder="Enter completion details or reply note..."
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCompletingTask(null);
+                      setCompletingReplyNote('');
+                    }}
+                    className="px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Mark Completed</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== TAB 2: CREATE JOB WORK ==================== */}
+      {activeSubTab === 'create_job_work' && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          {/* Job Work Form */}
+          <form
+            onSubmit={handleSaveJobWork}
+            className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  {editingJobId ? 'Edit Job Work Entry' : 'Create Job Work'}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Saves to the job work page in Google Sheet &amp; Job Work Ledger
+                </p>
+              </div>
+              {(editingJobId || linkedTaskId) && (
+                <button
+                  type="button"
+                  onClick={resetJobWorkForm}
+                  className="text-xs font-medium text-slate-500 hover:text-slate-800"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
+            {linkedTaskId && (
+              <div className="px-3 py-2 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-800">
+                Linked to queued task — saving will mark the task as Completed.
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Date *</label>
+                <input
+                  type="date"
+                  required
+                  value={jwDate}
+                  onChange={e => setJwDate(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">Job Type *</label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void refreshMasterLists()}
+                      disabled={isLoadingMasters}
+                      className="text-[11px] font-medium text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 whitespace-nowrap"
+                      title="Reload job types from job page in Google Sheet"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isLoadingMasters ? 'animate-spin text-blue-600' : ''}`} />
+                      <span>Reload</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAddJobType(prev => !prev);
+                        setNewJobTypeName('');
+                      }}
+                      className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 inline-flex items-center gap-0.5 whitespace-nowrap"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>{showAddJobType ? 'Close' : 'Add New'}</span>
+                    </button>
+                  </div>
+                </div>
+                <select
+                  value={jwJobType}
+                  onChange={e => setJwJobType(e.target.value)}
+                  required
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  <option value="">
+                    {isLoadingMasters && jobTypeOptions.length === 0
+                      ? 'Loading job types from job sheet...'
+                      : jobTypeOptions.length > 0
+                      ? `Select job type (${jobTypeOptions.length})`
+                      : 'No job types in job sheet'}
+                  </option>
+                  {jwJobType &&
+                    !jobTypeOptions.some(j => j.toLowerCase() === jwJobType.trim().toLowerCase()) && (
+                      <option value={jwJobType}>{jwJobType}</option>
+                    )}
+                  {jobTypeOptions.map(j => (
+                    <option key={j} value={j}>
+                      {j}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {showAddJobType && (
+              <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+                <div className="text-[11px] font-semibold text-slate-700">
+                  Add New Job Type (Saves to job page)
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={newJobTypeName}
+                    onChange={e => setNewJobTypeName(e.target.value)}
+                    placeholder="e.g. Fence Repair, Drainage..."
+                    autoFocus
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleAddNewJobType();
+                      } else if (e.key === 'Escape') {
+                        setShowAddJobType(false);
+                        setNewJobTypeName('');
+                      }
+                    }}
+                    className="flex-1 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={isSavingJobType}
+                    onClick={() => void handleAddNewJobType()}
+                    className="px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    {isSavingJobType ? 'Saving...' : 'Add'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddJobType(false);
+                      setNewJobTypeName('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-xs font-medium text-slate-600 whitespace-nowrap shrink-0"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">Site // Block *</label>
+                  <button
+                    type="button"
+                    onClick={() => void refreshMasterLists()}
+                    disabled={isLoadingMasters}
+                    className="text-[11px] font-medium text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 whitespace-nowrap"
+                    title="Reload site names from Site page in Google Sheet"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isLoadingMasters ? 'animate-spin text-blue-600' : ''}`} />
+                    <span>Reload</span>
+                  </button>
+                </div>
+                <select
+                  required
+                  value={jwSite}
+                  onChange={e => setJwSite(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  <option value="">
+                    {isLoadingMasters && sitePageOptions.length === 0
+                      ? 'Loading sites from Site sheet...'
+                      : sitePageOptions.length > 0
+                      ? `Select site (${sitePageOptions.length})`
+                      : 'No sites in Site sheet'}
+                  </option>
+                  {jwSite &&
+                    !sitePageOptions.some(s => s.toLowerCase() === jwSite.trim().toLowerCase()) && (
+                      <option value={jwSite}>{jwSite}</option>
+                    )}
+                  {sitePageOptions.map(s => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">Worker / Contractor *</label>
+                  <button
+                    type="button"
+                    onClick={() => void refreshMasterLists()}
+                    disabled={isLoadingMasters}
+                    className="text-[11px] font-medium text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 whitespace-nowrap"
+                    title="Reload workers from Tapper, Office & Supervisor sheets"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isLoadingMasters ? 'animate-spin text-blue-600' : ''}`} />
+                    <span>Reload</span>
+                  </button>
+                </div>
+                <select
+                  required
+                  value={jwWorker}
+                  onChange={e => setJwWorker(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  <option value="">
+                    {isLoadingMasters && workerOptions.length === 0
+                      ? 'Loading Tapper, Office & Supervisor lists...'
+                      : workerOptions.length > 0
+                      ? `Select worker (${workerOptions.length})`
+                      : 'No workers in Tapper, Office or Supervisor sheet'}
+                  </option>
+                  {jwWorker &&
+                    !workerOptions.some(w => w.toLowerCase() === jwWorker.trim().toLowerCase()) && (
+                      <option value={jwWorker}>{jwWorker}</option>
+                    )}
+                  {tapperWorkerOptions.length > 0 && (
+                    <optgroup label={`Tapper Sheet (${tapperWorkerOptions.length})`}>
+                      {tapperWorkerOptions.map(w => (
+                        <option key={`tap-${w}`} value={w}>
+                          {w}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {officeOnlyWorkerOptions.length > 0 && (
+                    <optgroup label={`Office Sheet (${officeOnlyWorkerOptions.length})`}>
+                      {officeOnlyWorkerOptions.map(w => (
+                        <option key={`off-${w}`} value={w}>
+                          {w}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {supervisorOnlyWorkerOptions.length > 0 && (
+                    <optgroup label={`Supervisor Sheet (${supervisorOnlyWorkerOptions.length})`}>
+                      {supervisorOnlyWorkerOptions.map(w => (
+                        <option key={`sup-${w}`} value={w}>
+                          {w}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">Monitoring Staff</label>
+                  <button
+                    type="button"
+                    onClick={() => void refreshMasterLists()}
+                    disabled={isLoadingMasters}
+                    className="text-[11px] font-medium text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 whitespace-nowrap"
+                    title="Reload monitoring staff from Supervisor & Office sheets"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isLoadingMasters ? 'animate-spin text-blue-600' : ''}`} />
+                    <span>Reload</span>
+                  </button>
+                </div>
+                <select
+                  value={jwMonitoringStaff}
+                  onChange={e => setJwMonitoringStaff(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  <option value="">
+                    {isLoadingMasters &&
+                    monitoringSupervisorOptions.length === 0 &&
+                    monitoringOfficeOptions.length === 0
+                      ? 'Loading Supervisor & Office staff...'
+                      : 'Select monitoring staff (optional)'}
+                  </option>
+                  {jwMonitoringStaff &&
+                    !monitoringSupervisorOptions.some(
+                      s => s.toLowerCase() === jwMonitoringStaff.trim().toLowerCase()
+                    ) &&
+                    !monitoringOfficeOptions.some(
+                      o => o.name.toLowerCase() === jwMonitoringStaff.trim().toLowerCase()
+                    ) && <option value={jwMonitoringStaff}>{jwMonitoringStaff}</option>}
+                  {monitoringSupervisorOptions.length > 0 && (
+                    <optgroup label={`Supervisor Sheet (${monitoringSupervisorOptions.length})`}>
+                      {monitoringSupervisorOptions.map(s => (
+                        <option key={`mon-sup-${s}`} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {monitoringOfficeOptions.length > 0 && (
+                    <optgroup label={`Office Sheet (${monitoringOfficeOptions.length})`}>
+                      {monitoringOfficeOptions.map(o => (
+                        <option key={`mon-off-${o.name}`} value={o.name}>
+                          {o.role ? `${o.name} — ${o.role}` : o.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">Accounting Staff</label>
+                  <button
+                    type="button"
+                    onClick={() => void refreshMasterLists()}
+                    disabled={isLoadingMasters}
+                    className="text-[11px] font-medium text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 whitespace-nowrap"
+                    title="Reload accounting staff from Office sheet"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isLoadingMasters ? 'animate-spin text-blue-600' : ''}`} />
+                    <span>Reload</span>
+                  </button>
+                </div>
+                <select
+                  value={jwAccountingStaff}
+                  onChange={e => setJwAccountingStaff(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  <option value="">
+                    {isLoadingMasters &&
+                    accountingPrimaryOptions.length === 0 &&
+                    accountingOtherOptions.length === 0
+                      ? 'Loading Office staff...'
+                      : 'Select accounting staff (optional)'}
+                  </option>
+                  {jwAccountingStaff &&
+                    !accountingPrimaryOptions.some(
+                      a => a.name.toLowerCase() === jwAccountingStaff.trim().toLowerCase()
+                    ) &&
+                    !accountingOtherOptions.some(
+                      a => a.name.toLowerCase() === jwAccountingStaff.trim().toLowerCase()
+                    ) && <option value={jwAccountingStaff}>{jwAccountingStaff}</option>}
+                  {accountingPrimaryOptions.length > 0 && (
+                    <optgroup label={`Accounts / Finance Staff (${accountingPrimaryOptions.length})`}>
+                      {accountingPrimaryOptions.map(a => (
+                        <option key={`acc-pri-${a.name}`} value={a.name}>
+                          {a.role ? `${a.name} — ${a.role}` : a.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {accountingOtherOptions.length > 0 && (
+                    <optgroup label={`Other Office Staff (${accountingOtherOptions.length})`}>
+                      {accountingOtherOptions.map(a => (
+                        <option key={`acc-oth-${a.name}`} value={a.name}>
+                          {a.role ? `${a.name} — ${a.role}` : a.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-semibold text-slate-700">Material Name</label>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void refreshMasterLists()}
+                    disabled={isLoadingMasters}
+                    className="text-[11px] font-medium text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 whitespace-nowrap"
+                    title="Reload materials from MATERIALS page in Google Sheet"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isLoadingMasters ? 'animate-spin text-blue-600' : ''}`} />
+                    <span>Reload</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddJwMaterial(prev => {
+                        const next = !prev;
+                        if (next && jwMaterialUsed.trim()) {
+                          setNewJwMatName(jwMaterialUsed.trim());
+                        } else if (!next) {
+                          setNewJwMatName('');
+                          setNewJwMatUnitCost('');
+                        }
+                        return next;
+                      });
+                    }}
+                    className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 inline-flex items-center gap-0.5 whitespace-nowrap"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>{showAddJwMaterial ? 'Close' : 'Add New'}</span>
+                  </button>
+                </div>
+              </div>
+              <select
+                value={jwMaterialUsed}
+                onChange={e => handleSelectJwMaterial(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+              >
+                <option value="">
+                  {isLoadingMasters && sortedMaterialOptions.length === 0
+                    ? 'Loading materials from MATERIALS sheet...'
+                    : sortedMaterialOptions.length > 0
+                    ? `Select material (${sortedMaterialOptions.length}) — optional`
+                    : 'No materials in MATERIALS sheet'}
+                </option>
+                {jwMaterialUsed &&
+                  !sortedMaterialOptions.some(
+                    m => m.name.trim().toLowerCase() === jwMaterialUsed.trim().toLowerCase()
+                  ) && <option value={jwMaterialUsed}>{jwMaterialUsed}</option>}
+                {sortedMaterialOptions.map(m => (
+                  <option key={m.id} value={m.name}>
+                    {m.stockQty > 0
+                      ? `${m.name} (${formatNumber(m.stockQty)} ${m.unit})`
+                      : `${m.name} (${m.unit})`}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {showAddJwMaterial && (
+              <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
+                <div className="text-[11px] font-semibold text-slate-700">
+                  Add New Material (Saves to MATERIALS page)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                  <input
+                    type="text"
+                    value={newJwMatName}
+                    onChange={e => setNewJwMatName(e.target.value)}
+                    placeholder="Material name *"
+                    autoFocus
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleAddNewJwMaterial();
+                      } else if (e.key === 'Escape') {
+                        setShowAddJwMaterial(false);
+                        setNewJwMatName('');
+                        setNewJwMatUnitCost('');
+                      }
+                    }}
+                    className="sm:col-span-2 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                  />
+                  <select
+                    value={newJwMatUnit}
+                    onChange={e => setNewJwMatUnit(e.target.value)}
+                    aria-label="Material Unit"
+                    className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                  >
+                    {MATERIAL_UNITS.map(u => (
+                      <option key={u} value={u}>
+                        {u}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={newJwMatUnitCost}
+                    onChange={e => setNewJwMatUnitCost(e.target.value)}
+                    placeholder="Rate/Unit"
+                    className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500 tabular-nums"
+                  />
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddJwMaterial(false);
+                      setNewJwMatName('');
+                      setNewJwMatUnitCost('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-xs font-medium text-slate-600"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSavingJobMaterial}
+                    onClick={() => void handleAddNewJwMaterial()}
+                    className="px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold"
+                  >
+                    {isSavingJobMaterial ? 'Saving...' : 'Add'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Material Qty</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={jwMaterialQty}
+                  onChange={e => handleJwMaterialQtyChange(e.target.value)}
+                  placeholder="0"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Material Cost (INR)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={jwMaterialCost}
+                  onChange={e => setJwMaterialCost(e.target.value)}
+                  placeholder="0"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Status</label>
+                <select
+                  value={jwStatus}
+                  onChange={e => setJwStatus(e.target.value as 'Completed' | 'In Progress' | 'Verified')}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  <option value="Completed">Completed</option>
+                  <option value="In Progress">In Progress</option>
+                  <option value="Verified">Verified</option>
+                </select>
+              </div>
+            </div>
+
+            {!editingJobId && (jwMaterialId || jwMaterialUsed.trim()) && (
+              <label className="flex items-center gap-2 text-xs text-slate-600 select-none cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deductStockOnSave}
+                  onChange={e => setDeductStockOnSave(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                <span>Deduct used quantity from Materials stock on save</span>
+              </label>
+            )}
+
+            <div className="grid grid-cols-4 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Units Done</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={jwUnitsDone}
+                  onChange={e => setJwUnitsDone(e.target.value)}
+                  placeholder="0"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Unit</label>
+                <select
+                  value={jwUnitType}
+                  onChange={e => setJwUnitType(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  {WORK_UNITS.map(u => (
+                    <option key={u} value={u}>
+                      {u}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Labour (INR)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={jwLaborCost}
+                  onChange={e => setJwLaborCost(e.target.value)}
+                  placeholder="0"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Other (INR)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={jwOtherExp}
+                  onChange={e => setJwOtherExp(e.target.value)}
+                  placeholder="0"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Remarks</label>
+              <input
+                type="text"
+                value={jwRemarks}
+                onChange={e => setJwRemarks(e.target.value)}
+                placeholder="Work notes or supervisor verification"
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs">
+              <span className="text-slate-500 tabular-nums">
+                Rate/Unit: <strong className="text-slate-800">{formatCurrency(computedJwRate)}</strong>
+              </span>
+              <span className="text-slate-700 font-semibold tabular-nums">
+                Total Expense: <strong className="text-slate-900 text-sm">{formatCurrency(computedJwTotal)}</strong>
+              </span>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isSavingJobWork}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              <span>
+                {isSavingJobWork
+                  ? 'Saving to job work page...'
+                  : editingJobId
+                  ? 'Update Job Work'
+                  : 'Save Job Work'}
+              </span>
+            </button>
+          </form>
+
+          {/* Job Work Ledger Table */}
+          <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Job Work Ledger</h3>
+                <p className="text-xs text-slate-500 tabular-nums">
+                  {filteredJobWorks.length} entries · Loaded from job work page in Google Sheet · Total{' '}
+                  {formatCurrency(filteredJobWorks.reduce((s, r) => s + (r.totalAmount || 0), 0))}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={jwSearch}
+                    onChange={e => setJwSearch(e.target.value)}
+                    placeholder="Search site, worker, job..."
+                    className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 w-44"
+                  />
+                </div>
+                <select
+                  value={jwStatusFilter}
+                  onChange={e =>
+                    setJwStatusFilter(e.target.value as 'ALL' | 'Completed' | 'In Progress' | 'Verified')
+                  }
+                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-500"
+                >
+                  <option value="ALL">All Statuses</option>
+                  <option value="Completed">Completed</option>
+                  <option value="In Progress">In Progress</option>
+                  <option value="Verified">Verified</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void refreshMasterLists()}
+                  disabled={isLoadingMasters}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-50"
+                  title="Reload Job Work Ledger from job work page in Google Sheet"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMasters ? 'animate-spin' : ''}`} />
+                  <span>Reload</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto max-h-[540px]">
+              <table className="w-full text-left text-xs text-slate-700">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold sticky top-0">
+                  <tr>
+                    <th className="py-3 px-3 whitespace-nowrap">Date</th>
+                    <th className="py-3 px-3">Site // Job</th>
+                    <th className="py-3 px-3">Worker &amp; Material</th>
+                    <th className="py-3 px-3 text-right whitespace-nowrap">Labour</th>
+                    <th className="py-3 px-3 text-right whitespace-nowrap">Mat. Cost</th>
+                    <th className="py-3 px-3 text-right whitespace-nowrap">Total</th>
+                    <th className="py-3 px-3">Status</th>
+                    <th className="py-3 px-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredJobWorks.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-12 px-4 text-center text-slate-500">
+                        {isLoadingMasters
+                          ? 'Loading job work page from Google Sheet...'
+                          : mergedJobWorkRecords.length === 0
+                          ? 'No entries found in the job work page in Google Sheet yet.'
+                          : 'No job work records match your filters.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredJobWorks.slice(0, 100).map(r => (
+                      <tr key={r.id} className="hover:bg-slate-50 transition-colors">
+                        <td className="py-2.5 px-3 whitespace-nowrap tabular-nums text-slate-600">
+                          {r.date || formatDDMMYY(r.isoDate)}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-semibold text-slate-900">{r.site}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {r.jobType}
+                            {r.unitsDone ? ` · ${formatNumber(r.unitsDone)} ${r.unitType || ''}` : ''}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-medium text-slate-800">{r.worker}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {r.materialUsed
+                              ? `${r.materialUsed}${r.materialQty ? ` (${formatNumber(r.materialQty)})` : ''}`
+                              : 'No material logged'}
+                          </div>
+                          {(r.monitoringStaff || r.accountingStaff) && (
+                            <div className="text-[11px] text-slate-400">
+                              {r.monitoringStaff ? `Mon: ${r.monitoringStaff}` : ''}
+                              {r.monitoringStaff && r.accountingStaff ? ' · ' : ''}
+                              {r.accountingStaff ? `Acc: ${r.accountingStaff}` : ''}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums">{formatCurrency(r.laborCost)}</td>
+                        <td className="py-2.5 px-3 text-right tabular-nums">{formatCurrency(r.materialCost)}</td>
+                        <td className="py-2.5 px-3 text-right tabular-nums font-bold text-slate-900">
+                          {formatCurrency(r.totalAmount)}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span
+                            className={`font-semibold ${
+                              r.status === 'Verified' || r.status === 'Completed'
+                                ? 'text-emerald-700'
+                                : 'text-amber-700'
+                            }`}
+                          >
+                            {r.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleEditJobWork(r)}
+                              className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+                              title="Edit job work"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteJobWork(r)}
+                              className="p-1.5 rounded-md text-slate-500 hover:text-rose-700 hover:bg-rose-50"
+                              title="Delete job work"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 3: MATERIALS ==================== */}
+      {activeSubTab === 'materials' && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          {/* Add / Edit Material Form */}
+          <form
+            onSubmit={handleSaveMaterial}
+            className="xl:col-span-4 bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  {editingMaterialId ? 'Edit Material' : 'Add Material'}
+                </h3>
+                <p className="text-xs text-slate-500">Maintain field inputs, unit rates, and stock quantities</p>
+              </div>
+              {editingMaterialId && (
+                <button
+                  type="button"
+                  onClick={resetMaterialForm}
+                  className="text-xs font-medium text-slate-500 hover:text-slate-800"
+                >
+                  Cancel Edit
+                </button>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Material Name *</label>
+              <input
+                type="text"
+                required
+                value={matName}
+                onChange={e => setMatName(e.target.value)}
+                placeholder="e.g. Formic Acid 85% / Rainguard Adhesive"
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Category</label>
+                <select
+                  value={matCategory}
+                  onChange={e => setMatCategory(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  {MATERIAL_CATEGORIES.map(c => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Unit</label>
+                <select
+                  value={matUnit}
+                  onChange={e => setMatUnit(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  {MATERIAL_UNITS.map(u => (
+                    <option key={u} value={u}>
+                      {u}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Current Stock</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={matStockQty}
+                  onChange={e => setMatStockQty(e.target.value)}
+                  placeholder="0"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Reorder At</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={matReorderLevel}
+                  onChange={e => setMatReorderLevel(e.target.value)}
+                  placeholder="5"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Unit Cost (INR)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={matUnitCost}
+                  onChange={e => setMatUnitCost(e.target.value)}
+                  placeholder="0"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Supplier / Vendor</label>
+              <input
+                type="text"
+                value={matSupplier}
+                onChange={e => setMatSupplier(e.target.value)}
+                placeholder="Optional supplier name"
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Notes / Store Location</label>
+              <textarea
+                rows={2}
+                value={matNotes}
+                onChange={e => setMatNotes(e.target.value)}
+                placeholder="Storage shed, mixing instructions..."
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <button
+              type="submit"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{editingMaterialId ? 'Save Material Changes' : 'Add Material'}</span>
+            </button>
+          </form>
+
+          {/* Materials Inventory Table */}
+          <div className="xl:col-span-8 bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Materials Catalog &amp; Stock Ledger</h3>
+                <p className="text-xs text-slate-500 tabular-nums">
+                  {filteredMaterials.length} items · Total Value{' '}
+                  {formatCurrency(filteredMaterials.reduce((s, m) => s + m.stockQty * m.unitCost, 0))}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={matSearch}
+                    onChange={e => setMatSearch(e.target.value)}
+                    placeholder="Search materials..."
+                    className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 w-44"
+                  />
+                </div>
+                <select
+                  value={matCategoryFilter}
+                  onChange={e => setMatCategoryFilter(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-500"
+                >
+                  <option value="ALL">All Categories</option>
+                  {MATERIAL_CATEGORIES.map(c => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-700">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold">
+                  <tr>
+                    <th className="py-3 px-4">Material</th>
+                    <th className="py-3 px-3 text-right whitespace-nowrap">In Stock</th>
+                    <th className="py-3 px-3 text-right whitespace-nowrap">Unit Cost</th>
+                    <th className="py-3 px-3 text-right whitespace-nowrap">Stock Value</th>
+                    <th className="py-3 px-3 text-right whitespace-nowrap">Used (Jobs)</th>
+                    <th className="py-3 px-3 whitespace-nowrap">Stock Status</th>
+                    <th className="py-3 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredMaterials.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-12 px-4 text-center text-slate-500">
+                        {materials.length === 0
+                          ? 'No materials added yet. Add chemicals, fertilizers, rainguard supplies, or tools on the left.'
+                          : 'No materials match your search.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredMaterials.map(m => {
+                      const isLow = m.stockQty <= m.reorderLevel;
+                      const usage = materialUsageMap.get(m.name.trim().toLowerCase());
+                      const stockVal = m.stockQty * m.unitCost;
+                      return (
+                        <tr key={m.id} className="hover:bg-slate-50 transition-colors">
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-slate-900">{m.name}</div>
+                            <div className="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
+                              {m.category && <span>{m.category}</span>}
+                              {m.supplier && (
+                                <>
+                                  {m.category && <span aria-hidden="true">·</span>}
+                                  <span>{m.supplier}</span>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center justify-end gap-1.5 tabular-nums">
+                              <button
+                                type="button"
+                                onClick={() => void handleAdjustStock(m.id, -1)}
+                                className="w-6 h-6 rounded border border-slate-200 hover:bg-slate-100 inline-flex items-center justify-center text-slate-600"
+                                title="Decrease stock by 1"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <span className="font-semibold text-slate-900 min-w-[4rem] text-center">
+                                {formatNumber(m.stockQty)} {m.unit}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleAdjustStock(m.id, 1)}
+                                className="w-6 h-6 rounded border border-slate-200 hover:bg-slate-100 inline-flex items-center justify-center text-slate-600"
+                                title="Increase stock by 1"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-right tabular-nums text-slate-600">
+                            {formatCurrency(m.unitCost)}
+                          </td>
+                          <td className="py-3 px-3 text-right tabular-nums font-semibold text-slate-900">
+                            {formatCurrency(stockVal)}
+                          </td>
+                          <td className="py-3 px-3 text-right tabular-nums text-slate-600">
+                            {usage ? `${formatNumber(usage.usedQty)} (${usage.jobCount})` : '0'}
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center gap-1 font-semibold ${
+                                isLow ? 'text-amber-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {isLow ? (
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                              ) : (
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                              )}
+                              <span>{isLow ? 'Low Stock' : 'In Stock'}</span>
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleStartRestockPurchase(m)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-blue-700 transition-colors"
+                                title="Log material purchase to restock"
+                              >
+                                <ShoppingCart className="w-3 h-3" />
+                                <span>Purchase</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleEditMaterial(m)}
+                                className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+                                title="Edit material"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteMaterial(m.id)}
+                                className="p-1.5 rounded-md text-slate-500 hover:text-rose-700 hover:bg-rose-50"
+                                title="Delete material"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 4: PURCHASE ==================== */}
+      {activeSubTab === 'purchase' && (
+        <div className="space-y-4">
+          {lowStockMaterials.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-amber-800 font-medium">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  Low stock items needing restock ({lowStockMaterials.length}):
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {lowStockMaterials.slice(0, 5).map(m => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => handleStartRestockPurchase(m)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-800 transition-colors whitespace-nowrap"
+                  >
+                    <span>{m.name}</span>
+                    <span className="text-slate-500 tabular-nums">
+                      ({formatNumber(m.stockQty)} {m.unit})
+                    </span>
+                    <span className="text-blue-700 font-semibold">Restock</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+            {/* Material Purchase Form */}
+            <form
+              onSubmit={handleSavePurchase}
+              className="xl:col-span-4 bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    {editingPurchaseId ? 'Edit Material Purchase' : 'Record Purchase'}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Log material bills and update estate inventory automatically
+                  </p>
+                </div>
+                {editingPurchaseId && (
+                  <button
+                    type="button"
+                    onClick={resetPurchaseForm}
+                    className="text-xs font-medium text-slate-500 hover:text-slate-800"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Purchase Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={purDate}
+                    onChange={e => setPurDate(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Status</label>
+                  <select
+                    value={purStatus}
+                    onChange={e => setPurStatus(e.target.value as MaterialPurchaseStatus)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="Received">Received (In Stock)</option>
+                    <option value="Ordered">Ordered (Pending)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Select From Materials</label>
+                <select
+                  value={purMaterialId}
+                  onChange={e => handleSelectPurchaseMaterial(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  <option value="">New or custom material</option>
+                  {materials.map(m => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({formatNumber(m.stockQty)} {m.unit})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Material Name *</label>
+                <input
+                  type="text"
+                  required
+                  list="tm-materials-list"
+                  value={purMaterialName}
+                  onChange={e => {
+                    setPurMaterialName(e.target.value);
+                    const matched = materials.find(
+                      m => m.name.trim().toLowerCase() === e.target.value.trim().toLowerCase()
+                    );
+                    if (matched) setPurMaterialId(matched.id);
+                    else setPurMaterialId('');
+                  }}
+                  placeholder="e.g. Formic Acid 85% / Rainguard Plastic"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Category</label>
+                  <select
+                    value={purCategory}
+                    onChange={e => setPurCategory(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                  >
+                    {MATERIAL_CATEGORIES.map(c => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Unit</label>
+                  <select
+                    value={purUnit}
+                    onChange={e => setPurUnit(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                  >
+                    {MATERIAL_UNITS.map(u => (
+                      <option key={u} value={u}>
+                        {u}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Quantity *</label>
+                  <input
+                    type="number"
+                    required
+                    min="0.01"
+                    step="any"
+                    value={purQty}
+                    onChange={e => handlePurQtyOrUnitCostChange(e.target.value, purUnitCost)}
+                    placeholder="0"
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Unit Cost (INR)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={purUnitCost}
+                    onChange={e => handlePurQtyOrUnitCostChange(purQty, e.target.value)}
+                    placeholder="0"
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Total Cost (INR)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={purTotalCost}
+                    onChange={e => setPurTotalCost(e.target.value)}
+                    placeholder="0"
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums font-semibold"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Supplier / Vendor</label>
+                  <input
+                    type="text"
+                    value={purSupplier}
+                    onChange={e => setPurSupplier(e.target.value)}
+                    placeholder="Vendor or shop name"
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Bill / Invoice No.</label>
+                  <input
+                    type="text"
+                    value={purInvoiceNo}
+                    onChange={e => setPurInvoiceNo(e.target.value)}
+                    placeholder="Optional bill no."
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Site / Store</label>
+                  <input
+                    type="text"
+                    list="tm-sites-list"
+                    value={purSite}
+                    onChange={e => setPurSite(e.target.value)}
+                    placeholder="Central Store or site"
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Mode</label>
+                  <select
+                    value={purPaymentMode}
+                    onChange={e =>
+                      setPurPaymentMode(e.target.value as 'Cash' | 'UPI' | 'Bank Transfer' | 'Credit')
+                    }
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="Cash">Cash</option>
+                    <option value="UPI">UPI</option>
+                    <option value="Bank Transfer">Bank Transfer</option>
+                    <option value="Credit">Credit</option>
+                  </select>
+                </div>
+              </div>
+
+              {purStatus === 'Received' && (
+                <label className="flex items-center gap-2 text-xs text-slate-600 select-none cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={purAddToStock}
+                    onChange={e => setPurAddToStock(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>Add purchased quantity to Materials stock &amp; update unit rate</span>
+                </label>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Notes</label>
+                <textarea
+                  rows={2}
+                  value={purNotes}
+                  onChange={e => setPurNotes(e.target.value)}
+                  placeholder="Delivery remarks, batch details..."
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{editingPurchaseId ? 'Update Purchase' : 'Save Purchase'}</span>
+              </button>
+            </form>
+
+            {/* Material Purchases Ledger */}
+            <div className="xl:col-span-8 bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Material Purchase Ledger</h3>
+                  <p className="text-xs text-slate-500 tabular-nums">
+                    {filteredPurchases.length} records · Total{' '}
+                    {formatCurrency(filteredPurchases.reduce((s, p) => s + (p.totalCost || 0), 0))}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={purSearch}
+                      onChange={e => setPurSearch(e.target.value)}
+                      placeholder="Search material, supplier, bill..."
+                      className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 w-48"
+                    />
+                  </div>
+                  <select
+                    value={purStatusFilter}
+                    onChange={e => setPurStatusFilter(e.target.value as 'ALL' | MaterialPurchaseStatus)}
+                    className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="ALL">All Statuses</option>
+                    <option value="Received">Received</option>
+                    <option value="Ordered">Ordered</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs text-slate-700">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold">
+                    <tr>
+                      <th className="py-3 px-3 whitespace-nowrap">Date</th>
+                      <th className="py-3 px-3">Material</th>
+                      <th className="py-3 px-3">Supplier &amp; Bill</th>
+                      <th className="py-3 px-3 text-right whitespace-nowrap">Qty</th>
+                      <th className="py-3 px-3 text-right whitespace-nowrap">Rate</th>
+                      <th className="py-3 px-3 text-right whitespace-nowrap">Total Cost</th>
+                      <th className="py-3 px-3 whitespace-nowrap">Status</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredPurchases.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="py-12 px-4 text-center text-slate-500">
+                          {materialPurchases.length === 0
+                            ? 'No material purchases recorded yet. Log a purchase on the left to track bills and replenish stock.'
+                            : 'No purchases match your current filters.'}
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredPurchases.map(p => (
+                        <tr key={p.id} className="hover:bg-slate-50 transition-colors">
+                          <td className="py-3 px-3 whitespace-nowrap tabular-nums text-slate-600">
+                            {p.date || formatDDMMYY(p.isoDate)}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-semibold text-slate-900">{p.materialName}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {p.category}
+                              {p.site ? ` · ${p.site}` : ''}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-medium text-slate-800">{p.supplier || 'Direct Purchase'}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {p.paymentMode}
+                              {p.invoiceNo ? ` · #${p.invoiceNo}` : ''}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-right whitespace-nowrap tabular-nums font-medium">
+                            {formatNumber(p.quantity)} {p.unit}
+                          </td>
+                          <td className="py-3 px-3 text-right whitespace-nowrap tabular-nums text-slate-600">
+                            {formatCurrency(p.unitCost)}
+                          </td>
+                          <td className="py-3 px-3 text-right whitespace-nowrap tabular-nums font-bold text-slate-900">
+                            {formatCurrency(p.totalCost)}
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            {p.status === 'Received' ? (
+                              <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>Received</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 font-semibold text-amber-700">
+                                <Clock className="w-3.5 h-3.5" />
+                                <span>Ordered</span>
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              {p.status === 'Ordered' && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleMarkPurchaseReceived(p)}
+                                  className="px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-emerald-700 transition-colors"
+                                  title="Mark received and add to Materials stock"
+                                >
+                                  Receive
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleEditPurchase(p)}
+                                className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+                                title="Edit purchase"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeletePurchase(p)}
+                                className="p-1.5 rounded-md text-slate-500 hover:text-rose-700 hover:bg-rose-50"
+                                title="Delete purchase"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmDeleteJobWork && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-delete-jobwork-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xl max-w-md w-full p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h4 id="confirm-delete-jobwork-title" className="text-sm font-bold text-slate-900">
+                  Delete Job Work Entry?
+                </h4>
+                <p className="text-xs text-slate-600 mt-1">
+                  This will remove <strong>{confirmDeleteJobWork.jobType}</strong> for{' '}
+                  <strong>{confirmDeleteJobWork.site}</strong> ({confirmDeleteJobWork.worker}) from
+                  the Job Work Ledger and the <strong>job work</strong> page in Google Sheet.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteJobWork(null)}
+                className="text-slate-400 hover:text-slate-700 p-1"
+                aria-label="Cancel delete"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteJobWork(null)}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = confirmDeleteJobWork;
+                  setConfirmDeleteJobWork(null);
+                  void handleDeleteJobWork(target);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold"
+              >
+                Delete Entry
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

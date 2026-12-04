@@ -4,6 +4,7 @@ import {
   SiteWorkSummary, 
   JobWorkKPIs 
 } from '../types';
+import defaultJobWorkData from '../data/defaultJobWorkData.json';
 import { 
   calculateJobWorkKPIs, 
   calculateSiteWorkSummaries, 
@@ -57,7 +58,9 @@ interface SiteWiseWorksViewProps {
 
 export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRecords }) => {
   const [sheetUrl, setSheetUrl] = useState<string>(() => {
-    return localStorage.getItem('cached_jobwork_sheet_url') || DEFAULT_SHEET3_JOBWORK_URL;
+    const cached = localStorage.getItem('cached_jobwork_sheet_url');
+    if (cached && !cached.includes('1Xu_Tknuv4')) return cached;
+    return DEFAULT_SHEET3_JOBWORK_URL;
   });
 
   const [records, setRecords] = useState<JobWorkRecord[]>(() => {
@@ -71,8 +74,14 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
     } catch (e) {
       console.warn('Failed to parse cached job work data:', e);
     }
-    return [];
+    return (defaultJobWorkData as JobWorkRecord[]) || [];
   });
+
+  useEffect(() => {
+    if (initialRecords && initialRecords.length > 0) {
+      setRecords(initialRecords);
+    }
+  }, [initialRecords]);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedSite, setSelectedSite] = useState<string>('ALL');
@@ -82,9 +91,9 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
   const [syncStatus, setSyncStatus] = useState<{ message: string; isError?: boolean } | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
 
-  // Date Range Filter State
-  const [startDate, setStartDate] = useState<string>('2026-05-01');
-  const [endDate, setEndDate] = useState<string>('2026-05-31');
+  // Date Range Filter State - Default to ALL (no date restriction)
+  const [startDate, setStartDate] = useState<string>('');
+  const [endDate, setEndDate] = useState<string>('');
   const [datePreset, setDatePreset] = useState<string>('ALL');
 
   // Print A4 Modal State
@@ -111,7 +120,8 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
       setTimeout(() => setPdfToast(null), 7000);
     } catch (err) {
       console.error('PDF Generation error:', err);
-      setPdfToast('Generating report document...');
+      const msg = err instanceof Error ? err.message : 'Unable to generate PDF.';
+      setPdfToast(`PDF generation failed: ${msg}`);
     } finally {
       setIsGeneratingPdf(false);
     }
@@ -171,17 +181,33 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
       setEndDate('');
       return;
     }
-    const today = new Date(2026, 4, 31); // May 31, 2026 reference
-    let start = new Date(today);
+
+    // Determine reference date: use latest date in records if available (e.g., July 2026)
+    let refDate = new Date(2026, 6, 31); // Default July 31, 2026
+    if (records.length > 0) {
+      const dates = records
+        .map(r => r.isoDate)
+        .filter((d): d is string => !!d && d.length === 10)
+        .sort();
+      if (dates.length > 0) {
+        const latestIso = dates[dates.length - 1];
+        const [y, m, d] = latestIso.split('-').map(Number);
+        if (y && m && d) {
+          refDate = new Date(y, m - 1, d);
+        }
+      }
+    }
+
+    let start = new Date(refDate);
     if (preset === 'THIS_MONTH') {
-      start = new Date(today.getFullYear(), today.getMonth(), 1);
+      start = new Date(refDate.getFullYear(), refDate.getMonth(), 1);
     } else if (preset === 'LAST_30') {
-      start.setDate(today.getDate() - 30);
+      start.setDate(refDate.getDate() - 30);
     } else if (preset === 'LAST_90') {
-      start.setDate(today.getDate() - 90);
+      start.setDate(refDate.getDate() - 90);
     }
     setStartDate(start.toISOString().slice(0, 10));
-    setEndDate(today.toISOString().slice(0, 10));
+    setEndDate(refDate.toISOString().slice(0, 10));
   };
 
   // Extract normalized YYYY-MM-DD ISO string from record
@@ -395,70 +421,96 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
         )}
       </div>
 
-      {/* KPI Stats Grid */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        {/* Total Cost */}
+      {/* KPI Stats Grid - 4 Primary Metrics */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {/* Metric 1: Total Material Cost */}
         <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm relative overflow-hidden group hover:shadow-md transition-all">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Total Work Expense</span>
-            <div className="p-2.5 rounded-xl bg-emerald-50 text-emerald-600">
-              <DollarSign className="w-5 h-5" />
-            </div>
-          </div>
-          <div className="mt-2">
-            <div className="text-2xl font-black text-slate-900">{formatCurrency(kpis.totalJobCost)}</div>
-            <div className="text-xs text-slate-500 mt-1 flex items-center gap-1">
-              <span className="font-bold text-emerald-600">{siteSummaries.length}</span> active sites analyzed
-            </div>
-          </div>
-        </div>
-
-        {/* Labor Wages */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm relative overflow-hidden group hover:shadow-md transition-all">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Labour Cost (Wages)</span>
-            <div className="p-2.5 rounded-xl bg-blue-50 text-blue-600">
-              <Users className="w-5 h-5" />
-            </div>
-          </div>
-          <div className="mt-2">
-            <div className="text-2xl font-black text-slate-900">{formatCurrency(kpis.totalLaborCost)}</div>
-            <div className="text-xs text-slate-500 mt-1">
-              {kpis.totalJobCost > 0 ? `${Math.round((kpis.totalLaborCost / kpis.totalJobCost) * 100)}% of total works cost` : '0%'}
-            </div>
-          </div>
-        </div>
-
-        {/* Material Expenses */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm relative overflow-hidden group hover:shadow-md transition-all">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Material Cost</span>
-            <div className="p-2.5 rounded-xl bg-amber-50 text-amber-600">
+            <span className="text-xs font-bold text-amber-700 uppercase tracking-wider">Total Material Cost</span>
+            <div className="p-2.5 rounded-xl bg-amber-50 text-amber-600 border border-amber-100">
               <Wrench className="w-5 h-5" />
             </div>
           </div>
           <div className="mt-2">
-            <div className="text-2xl font-black text-slate-900">{formatCurrency(kpis.totalMaterialCost)}</div>
-            <div className="text-xs text-slate-500 mt-1">
-              Chemicals, rain guards, fertilizers
+            <div className="text-2xl sm:text-3xl font-black text-slate-900">{formatCurrency(kpis.totalMaterialCost)}</div>
+            <div className="text-xs text-slate-500 mt-1 flex items-center justify-between">
+              <span>Chemicals, rain guards, tools</span>
+              <span className="font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-md text-[11px]">
+                {kpis.totalJobCost > 0 ? `${((kpis.totalMaterialCost / kpis.totalJobCost) * 100).toFixed(1)}%` : '0%'}
+              </span>
             </div>
           </div>
         </div>
 
-        {/* Total Tasks & Sites */}
+        {/* Metric 2: Salaries / Labour Wages */}
         <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm relative overflow-hidden group hover:shadow-md transition-all">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Jobs & Units</span>
-            <div className="p-2.5 rounded-xl bg-purple-50 text-purple-600">
+            <span className="text-xs font-bold text-blue-700 uppercase tracking-wider">Salaries (Labour Cost)</span>
+            <div className="p-2.5 rounded-xl bg-blue-50 text-blue-600 border border-blue-100">
+              <Users className="w-5 h-5" />
+            </div>
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl sm:text-3xl font-black text-slate-900">{formatCurrency(kpis.totalLaborCost)}</div>
+            <div className="text-xs text-slate-500 mt-1 flex items-center justify-between">
+              <span>Worker wages & contract fees</span>
+              <span className="font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md text-[11px]">
+                {kpis.totalJobCost > 0 ? `${((kpis.totalLaborCost / kpis.totalJobCost) * 100).toFixed(1)}%` : '0%'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Metric 3: Total Units Done */}
+        <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm relative overflow-hidden group hover:shadow-md transition-all">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-purple-700 uppercase tracking-wider">Total Units Done</span>
+            <div className="p-2.5 rounded-xl bg-purple-50 text-purple-600 border border-purple-100">
               <Briefcase className="w-5 h-5" />
             </div>
           </div>
           <div className="mt-2">
-            <div className="text-2xl font-black text-slate-900">{formatNumber(kpis.totalJobs)} Tasks</div>
-            <div className="text-xs text-slate-500 mt-1">
-              {formatNumber(kpis.totalUnitsCompleted)} total units completed
+            <div className="text-2xl sm:text-3xl font-black text-slate-900">{formatNumber(kpis.totalUnitsCompleted)} <span className="text-sm font-semibold text-slate-500">Units</span></div>
+            <div className="text-xs text-slate-500 mt-1 flex items-center justify-between">
+              <span>Trees & maintenance tasks</span>
+              <span className="font-bold text-purple-700 bg-purple-50 px-2 py-0.5 rounded-md text-[11px]">
+                {formatNumber(kpis.totalJobs)} Jobs
+              </span>
             </div>
           </div>
+        </div>
+
+        {/* Metric 4: Total Expense (Material Cost + Salaries) */}
+        <div className="bg-gradient-to-br from-emerald-50 to-teal-50/50 rounded-2xl p-5 border-2 border-emerald-200 shadow-sm relative overflow-hidden group hover:shadow-md transition-all">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-extrabold text-emerald-900 uppercase tracking-wider">Total Expense</span>
+            <div className="p-2.5 rounded-xl bg-emerald-600 text-white shadow-sm">
+              <DollarSign className="w-5 h-5" />
+            </div>
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl sm:text-3xl font-black text-emerald-950">{formatCurrency(kpis.totalJobCost)}</div>
+            <div className="text-[11px] font-semibold text-emerald-800 mt-1 flex items-center gap-1">
+              <span>(Material Cost + Salaries)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Formula & Expense Equation Banner */}
+      <div className="bg-slate-900 text-white rounded-2xl p-4 shadow-sm flex flex-col md:flex-row items-center justify-between gap-3 text-xs border border-slate-800">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="bg-emerald-500/20 text-emerald-300 font-bold px-2.5 py-1 rounded-lg border border-emerald-500/30 text-[11px]">
+            Expense Formula
+          </span>
+          <span className="text-slate-300 font-medium">
+            Total Expense = <strong className="text-amber-400">Total Material Cost ({formatCurrency(kpis.totalMaterialCost)})</strong> + <strong className="text-blue-400">Salaries ({formatCurrency(kpis.totalLaborCost)})</strong> = <strong className="text-emerald-400 text-sm">{formatCurrency(kpis.totalJobCost)}</strong>
+          </span>
+        </div>
+        <div className="flex items-center gap-2 text-slate-300 shrink-0">
+          <span className="bg-slate-800 px-3 py-1 rounded-lg border border-slate-700 font-semibold text-slate-200">
+            Workload: <strong className="text-purple-300">{formatNumber(kpis.totalUnitsCompleted)}</strong> Total Units Done
+          </span>
         </div>
       </div>
 
@@ -752,10 +804,10 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
               <tr>
                 <th className="py-3 px-4">Site Name</th>
                 <th className="py-3 px-4 text-center">Jobs</th>
-                <th className="py-3 px-4 text-right">Units Done</th>
-                <th className="py-3 px-4 text-right">Labour Cost (₹)</th>
+                <th className="py-3 px-4 text-right">Total Units Done</th>
+                <th className="py-3 px-4 text-right">Salaries / Labour (₹)</th>
                 <th className="py-3 px-4 text-right">Material Cost (₹)</th>
-                <th className="py-3 px-4 text-right">Total Amount (₹)</th>
+                <th className="py-3 px-4 text-right font-extrabold text-slate-900 bg-emerald-50/50">Total Expense (₹)</th>
                 <th className="py-3 px-4 text-right">% Budget Share</th>
                 <th className="py-3 px-4">Key Job Types</th>
               </tr>
@@ -780,7 +832,7 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
                   <td className="py-3.5 px-4 text-right font-medium text-amber-700">
                     {formatCurrency(s.totalMaterialCost)}
                   </td>
-                  <td className="py-3.5 px-4 text-right font-bold text-slate-900">
+                  <td className="py-3.5 px-4 text-right font-bold text-emerald-950 bg-emerald-50/30">
                     {formatCurrency(s.totalAmount)}
                   </td>
                   <td className="py-3.5 px-4 text-right">
@@ -811,6 +863,30 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
                 </tr>
               ))}
             </tbody>
+            <tfoot className="bg-slate-100/90 font-bold border-t-2 border-slate-300 text-slate-900 text-xs">
+              <tr>
+                <td className="py-3 px-4 uppercase font-extrabold text-slate-800">
+                  Total Matrix Summary ({siteSummaries.length} Sites)
+                </td>
+                <td className="py-3 px-4 text-center font-bold text-slate-700">
+                  {formatNumber(kpis.totalJobs)}
+                </td>
+                <td className="py-3 px-4 text-right font-extrabold text-purple-900">
+                  {formatNumber(kpis.totalUnitsCompleted)}
+                </td>
+                <td className="py-3 px-4 text-right font-extrabold text-blue-800">
+                  {formatCurrency(kpis.totalLaborCost)}
+                </td>
+                <td className="py-3 px-4 text-right font-extrabold text-amber-800">
+                  {formatCurrency(kpis.totalMaterialCost)}
+                </td>
+                <td className="py-3 px-4 text-right font-black text-emerald-900 bg-emerald-100/60">
+                  {formatCurrency(kpis.totalJobCost)}
+                </td>
+                <td className="py-3 px-4 text-right text-slate-600 font-bold">100.0%</td>
+                <td className="py-3 px-4 text-slate-500 font-normal">Material + Salaries</td>
+              </tr>
+            </tfoot>
           </table>
         </div>
       </div>
@@ -843,13 +919,13 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
                 <th className="py-3 px-4">Date</th>
                 <th className="py-3 px-4">Site / Estate</th>
                 <th className="py-3 px-4">Job Work Description</th>
-                <th className="py-3 px-4">Worker / Contractor</th>
-                <th className="py-3 px-4 text-right">Units Done</th>
-                <th className="py-3 px-4 text-right">Rate/Unit (₹)</th>
+                <th className="py-3 px-4">Worker / Employee</th>
+                <th className="py-3 px-4">Material Used (Qty)</th>
+                <th className="py-3 px-4 text-right bg-amber-50 text-amber-900 border-x border-amber-100 font-bold">Material Cost (Col H) (₹)</th>
+                <th className="py-3 px-4 text-right bg-blue-50 text-blue-900 border-r border-blue-100 font-bold">Salary (Col I) (₹)</th>
+                <th className="py-3 px-4 text-right">Units Done (Col K)</th>
                 <th className="py-3 px-4 text-right bg-emerald-50 text-emerald-900 border-x border-emerald-100 font-bold">Labour Cost / Tree (₹)</th>
-                <th className="py-3 px-4 text-right">Labour (₹)</th>
-                <th className="py-3 px-4 text-right">Material (₹)</th>
-                <th className="py-3 px-4 text-right">Total Amount (₹)</th>
+                <th className="py-3 px-4 text-right font-extrabold text-slate-900 bg-emerald-100/50">Total Expense (₹)</th>
                 <th className="py-3 px-4 text-center">Status</th>
                 <th className="py-3 px-4">Remarks</th>
               </tr>
@@ -871,16 +947,30 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
                       <td className="py-3 px-4 font-semibold text-slate-900 whitespace-nowrap">{r.site}</td>
                       <td className="py-3 px-4 font-medium text-purple-900 whitespace-nowrap">{r.jobType}</td>
                       <td className="py-3 px-4 text-slate-700 font-medium whitespace-nowrap">{r.worker}</td>
-                      <td className="py-3 px-4 text-right font-medium text-slate-800 whitespace-nowrap">
-                        {formatNumber(r.unitsDone)} <span className="text-[10px] text-slate-400">{r.unitType}</span>
+                      <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
+                        {r.materialUsed ? (
+                          <span className="inline-flex items-center gap-1 bg-amber-50 text-amber-900 px-2 py-0.5 rounded border border-amber-200/60 font-medium text-[11px]">
+                            {r.materialUsed} {r.materialQty ? `(${r.materialQty})` : ''}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400 italic text-[11px]">—</span>
+                        )}
                       </td>
-                      <td className="py-3 px-4 text-right text-slate-600 font-medium whitespace-nowrap">₹{r.ratePerUnit}</td>
+                      <td className="py-3 px-4 text-right font-bold text-amber-800 bg-amber-50/30 border-x border-amber-100/50 whitespace-nowrap">
+                        ₹{formatNumber(r.materialCost, 2)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-bold text-blue-800 bg-blue-50/30 border-r border-blue-100/50 whitespace-nowrap">
+                        ₹{formatNumber(r.laborCost, 2)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-semibold text-purple-950 whitespace-nowrap">
+                        {formatNumber(r.unitsDone)} <span className="text-[10px] text-slate-400 font-normal">{r.unitType}</span>
+                      </td>
                       <td className="py-3 px-4 text-right font-bold text-emerald-700 bg-emerald-50/50 border-x border-emerald-100/60 whitespace-nowrap">
                         ₹{formatNumber(laborCostPerTree, 2)}
                       </td>
-                      <td className="py-3 px-4 text-right font-medium text-blue-700 whitespace-nowrap">₹{formatNumber(r.laborCost)}</td>
-                      <td className="py-3 px-4 text-right font-medium text-amber-700 whitespace-nowrap">₹{formatNumber(r.materialCost)}</td>
-                      <td className="py-3 px-4 text-right font-extrabold text-slate-900 whitespace-nowrap">₹{formatNumber(r.totalAmount)}</td>
+                      <td className="py-3 px-4 text-right font-black text-emerald-950 bg-emerald-50/30 whitespace-nowrap">
+                        ₹{formatNumber(r.totalAmount, 2)}
+                      </td>
                       <td className="py-3 px-4 text-center whitespace-nowrap">
                         <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold ${
                           r.status === 'Verified' ? 'bg-emerald-100 text-emerald-800' :
@@ -892,12 +982,37 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
                           {r.status}
                         </span>
                       </td>
-                      <td className="py-3 px-4 text-slate-500 max-w-xs truncate">{r.remarks || '-'}</td>
+                      <td className="py-3 px-4 text-slate-500 max-w-xs truncate text-[11px]">{r.remarks || '—'}</td>
                     </tr>
                   );
                 })
               )}
             </tbody>
+            <tfoot className="bg-slate-100/90 font-bold border-t-2 border-slate-300 text-slate-900 text-xs">
+              <tr>
+                <td colSpan={6} className="py-3 px-4 uppercase font-extrabold text-slate-800">
+                  Total Ledger Summary ({filteredRecords.length} Records)
+                </td>
+                <td className="py-3 px-4 text-right font-extrabold text-amber-800 bg-amber-100/60 whitespace-nowrap">
+                  ₹{formatNumber(kpis.totalMaterialCost, 2)}
+                </td>
+                <td className="py-3 px-4 text-right font-extrabold text-blue-800 bg-blue-100/60 whitespace-nowrap">
+                  ₹{formatNumber(kpis.totalLaborCost, 2)}
+                </td>
+                <td className="py-3 px-4 text-right font-extrabold text-purple-900 whitespace-nowrap">
+                  {formatNumber(kpis.totalUnitsCompleted)} Units
+                </td>
+                <td className="py-3 px-4 text-right font-bold text-emerald-800 bg-emerald-100/50 whitespace-nowrap">
+                  ₹{kpis.totalUnitsCompleted > 0 ? (kpis.totalLaborCost / kpis.totalUnitsCompleted).toFixed(2) : '0.00'} / tree
+                </td>
+                <td className="py-3 px-4 text-right font-black text-emerald-900 bg-emerald-100/80 whitespace-nowrap">
+                  ₹{formatNumber(kpis.totalJobCost, 2)}
+                </td>
+                <td colSpan={2} className="py-3 px-4 text-slate-500 text-[11px] font-normal">
+                  (Material + Salaries)
+                </td>
+              </tr>
+            </tfoot>
           </table>
         </div>
       </div>
@@ -1122,20 +1237,21 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
                 {/* Key Financial KPIs Summary Grid */}
                 <div className="grid grid-cols-4 gap-3 bg-slate-50 p-4 rounded-xl border border-slate-200 text-xs">
                   <div>
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">Total Work Expense</span>
-                    <span className="text-base font-black text-slate-900">{formatCurrency(kpis.totalJobCost)}</span>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800 block">Total Material Cost</span>
+                    <span className="text-base font-black text-amber-900">{formatCurrency(kpis.totalMaterialCost)}</span>
                   </div>
                   <div>
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">Labour Wages</span>
-                    <span className="text-base font-black text-blue-700">{formatCurrency(kpis.totalLaborCost)}</span>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-blue-800 block">Salaries (Labour)</span>
+                    <span className="text-base font-black text-blue-900">{formatCurrency(kpis.totalLaborCost)}</span>
                   </div>
                   <div>
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">Material Expense</span>
-                    <span className="text-base font-black text-amber-700">{formatCurrency(kpis.totalMaterialCost)}</span>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-purple-800 block">Total Units Done</span>
+                    <span className="text-base font-black text-purple-950">{formatNumber(kpis.totalUnitsCompleted)} Units ({formatNumber(kpis.totalJobs)} Jobs)</span>
                   </div>
-                  <div>
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">Total Work Tasks</span>
-                    <span className="text-base font-black text-slate-900">{formatNumber(kpis.totalJobs)} Tasks ({formatNumber(kpis.totalUnitsCompleted)} Units)</span>
+                  <div className="bg-emerald-100/60 -m-2 p-2 rounded-lg border border-emerald-300">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-950 block">Total Expense</span>
+                    <span className="text-base font-black text-emerald-950">{formatCurrency(kpis.totalJobCost)}</span>
+                    <span className="text-[9px] text-emerald-800 font-medium block">Material + Salaries</span>
                   </div>
                 </div>
 
@@ -1151,7 +1267,7 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
                         <th className="py-2 px-2.5 border-r border-slate-300">Site Name</th>
                         <th className="py-2 px-2.5 border-r border-slate-300 text-center">Jobs</th>
                         <th className="py-2 px-2.5 border-r border-slate-300 text-right">Units Done</th>
-                        <th className="py-2 px-2.5 border-r border-slate-300 text-right">Labour Wages (₹)</th>
+                        <th className="py-2 px-2.5 border-r border-slate-300 text-right">Salaries / Labour (₹)</th>
                         <th className="py-2 px-2.5 border-r border-slate-300 text-right">Material Cost (₹)</th>
                         <th className="py-2 px-2.5 text-right">Total Expense (₹)</th>
                       </tr>
@@ -1168,6 +1284,16 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
                         </tr>
                       ))}
                     </tbody>
+                    <tfoot className="bg-slate-100 font-bold border-t-2 border-slate-300 text-slate-900 text-[10px]">
+                      <tr>
+                        <td className="py-1.5 px-2.5 border-r border-slate-300 uppercase">Total ({siteSummaries.length} Sites)</td>
+                        <td className="py-1.5 px-2.5 border-r border-slate-300 text-center">{kpis.totalJobs}</td>
+                        <td className="py-1.5 px-2.5 border-r border-slate-300 text-right text-purple-900">{formatNumber(kpis.totalUnitsCompleted)}</td>
+                        <td className="py-1.5 px-2.5 border-r border-slate-300 text-right text-blue-800">₹{formatNumber(kpis.totalLaborCost)}</td>
+                        <td className="py-1.5 px-2.5 border-r border-slate-300 text-right text-amber-800">₹{formatNumber(kpis.totalMaterialCost)}</td>
+                        <td className="py-1.5 px-2.5 text-right text-emerald-950 font-black">₹{formatNumber(kpis.totalJobCost)}</td>
+                      </tr>
+                    </tfoot>
                   </table>
                 </div>
 
@@ -1184,19 +1310,20 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
                         <th className="py-1.5 px-2 border-r border-slate-300">Date</th>
                         <th className="py-1.5 px-2 border-r border-slate-300">Site / Location</th>
                         <th className="py-1.5 px-2 border-r border-slate-300">Job Description</th>
-                        <th className="py-1.5 px-2 border-r border-slate-300">Worker / Contractor</th>
-                        <th className="py-1.5 px-2 border-r border-slate-300 text-right">Units</th>
+                        <th className="py-1.5 px-2 border-r border-slate-300">Worker / Employee</th>
+                        <th className="py-1.5 px-2 border-r border-slate-300">Material (Qty)</th>
+                        <th className="py-1.5 px-2 border-r border-slate-300 text-right">Material Cost (₹)</th>
+                        <th className="py-1.5 px-2 border-r border-slate-300 text-right">Salaries / Labour (₹)</th>
+                        <th className="py-1.5 px-2 border-r border-slate-300 text-right">Units Done</th>
                         <th className="py-1.5 px-2 border-r border-slate-300 text-right bg-emerald-50 text-emerald-950 font-bold">Labour Cost / Tree (₹)</th>
-                        <th className="py-1.5 px-2 border-r border-slate-300 text-right">Labour (₹)</th>
-                        <th className="py-1.5 px-2 border-r border-slate-300 text-right">Material (₹)</th>
-                        <th className="py-1.5 px-2 border-r border-slate-300 text-right">Total (₹)</th>
+                        <th className="py-1.5 px-2 border-r border-slate-300 text-right">Total Expense (₹)</th>
                         <th className="py-1.5 px-2 text-center">Status</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200">
                       {filteredRecords.length === 0 ? (
                         <tr>
-                          <td colSpan={11} className="py-4 text-center text-slate-400">
+                          <td colSpan={12} className="py-4 text-center text-slate-400">
                             No records found for selected date range and filters.
                           </td>
                         </tr>
@@ -1210,11 +1337,14 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
                               <td className="py-1.5 px-2 border-r border-slate-200 font-semibold">{r.site}</td>
                               <td className="py-1.5 px-2 border-r border-slate-200">{r.jobType}</td>
                               <td className="py-1.5 px-2 border-r border-slate-200">{r.worker}</td>
+                              <td className="py-1.5 px-2 border-r border-slate-200 text-slate-700 whitespace-nowrap">
+                                {r.materialUsed ? `${r.materialUsed}${r.materialQty ? ` (${r.materialQty})` : ''}` : '—'}
+                              </td>
+                              <td className="py-1.5 px-2 border-r border-slate-200 text-right font-medium text-amber-700">₹{formatNumber(r.materialCost, 2)}</td>
+                              <td className="py-1.5 px-2 border-r border-slate-200 text-right font-medium text-blue-700">₹{formatNumber(r.laborCost, 2)}</td>
                               <td className="py-1.5 px-2 border-r border-slate-200 text-right font-medium">{formatNumber(r.unitsDone)} {r.unitType}</td>
                               <td className="py-1.5 px-2 border-r border-slate-200 text-right font-bold text-emerald-800 bg-emerald-50/60 whitespace-nowrap">₹{formatNumber(laborCostPerTree, 2)}</td>
-                              <td className="py-1.5 px-2 border-r border-slate-200 text-right font-medium text-blue-700">₹{formatNumber(r.laborCost)}</td>
-                              <td className="py-1.5 px-2 border-r border-slate-200 text-right font-medium text-amber-700">₹{formatNumber(r.materialCost)}</td>
-                              <td className="py-1.5 px-2 border-r border-slate-200 text-right font-bold">₹{formatNumber(r.totalAmount)}</td>
+                              <td className="py-1.5 px-2 border-r border-slate-200 text-right font-bold">₹{formatNumber(r.totalAmount, 2)}</td>
                               <td className="py-1.5 px-2 text-center font-medium">{r.status}</td>
                             </tr>
                           );
@@ -1223,10 +1353,14 @@ export const SiteWiseWorksView: React.FC<SiteWiseWorksViewProps> = ({ initialRec
                     </tbody>
                     <tfoot className="bg-slate-100 font-bold border-t-2 border-slate-300 text-slate-900">
                       <tr>
-                        <td colSpan={7} className="py-2 px-2 border-r border-slate-300 text-right uppercase">Total Statement Summary:</td>
-                        <td className="py-2 px-2 border-r border-slate-300 text-right text-blue-800">₹{formatNumber(kpis.totalLaborCost)}</td>
-                        <td className="py-2 px-2 border-r border-slate-300 text-right text-amber-800">₹{formatNumber(kpis.totalMaterialCost)}</td>
-                        <td className="py-2 px-2 border-r border-slate-300 text-right text-slate-900 text-xs">₹{formatNumber(kpis.totalJobCost)}</td>
+                        <td colSpan={6} className="py-2 px-2 border-r border-slate-300 text-right uppercase">Total Statement Summary:</td>
+                        <td className="py-2 px-2 border-r border-slate-300 text-right text-amber-800">₹{formatNumber(kpis.totalMaterialCost, 2)}</td>
+                        <td className="py-2 px-2 border-r border-slate-300 text-right text-blue-800">₹{formatNumber(kpis.totalLaborCost, 2)}</td>
+                        <td className="py-2 px-2 border-r border-slate-300 text-right text-purple-900">{formatNumber(kpis.totalUnitsCompleted)} Units</td>
+                        <td className="py-2 px-2 border-r border-slate-300 text-right text-emerald-800 font-bold">
+                          ₹{kpis.totalUnitsCompleted > 0 ? (kpis.totalLaborCost / kpis.totalUnitsCompleted).toFixed(2) : '0.00'}/tree
+                        </td>
+                        <td className="py-2 px-2 border-r border-slate-300 text-right text-slate-900 text-xs font-black">₹{formatNumber(kpis.totalJobCost, 2)}</td>
                         <td></td>
                       </tr>
                     </tfoot>

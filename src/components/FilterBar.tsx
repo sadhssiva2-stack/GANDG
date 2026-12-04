@@ -2,6 +2,13 @@ import React from 'react';
 import { FilterState } from '../types';
 import { Search, Calendar, Filter, RotateCcw, MapPin, Layers, Users, X } from 'lucide-react';
 
+interface MonthOption {
+  key: string;
+  label: string;
+  start: string;
+  end: string;
+}
+
 interface FilterBarProps {
   filters: FilterState;
   setFilters: React.Dispatch<React.SetStateAction<FilterState>>;
@@ -13,8 +20,18 @@ interface FilterBarProps {
   areasList: string[];
   totalFilteredCount: number;
   totalRecordsCount: number;
+  minIsoDate?: string;
+  maxIsoDate?: string;
+  availableMonths?: MonthOption[];
   onReset: () => void;
 }
+
+const shiftIsoDays = (iso: string, deltaDays: number): string => {
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  dt.setDate(dt.getDate() + deltaDays);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+};
 
 export const FilterBar: React.FC<FilterBarProps> = ({
   filters,
@@ -27,6 +44,9 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   areasList,
   totalFilteredCount,
   totalRecordsCount,
+  minIsoDate,
+  maxIsoDate,
+  availableMonths = [],
   onReset
 }) => {
   const hasActiveFilters =
@@ -39,6 +59,13 @@ export const FilterBar: React.FC<FilterBarProps> = ({
     filters.tapper !== 'ALL' ||
     filters.siteBlock !== 'ALL' ||
     filters.area !== 'ALL';
+
+  const latestMonth = availableMonths[0];
+  const anchorEnd = maxIsoDate || '2026-10-31';
+  const last30Start = shiftIsoDays(anchorEnd, -29);
+  const last90Start = shiftIsoDays(anchorEnd, -89);
+  const selectedMonthKey =
+    availableMonths.find(m => m.start === filters.startDate && m.end === filters.endDate)?.key || 'ALL';
 
   return (
     <div className="bg-white border-b border-slate-200 px-4 sm:px-6 lg:px-8 py-4 shadow-sm">
@@ -78,36 +105,61 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             >
               All Dates
             </button>
+            {latestMonth && (
+              <button
+                onClick={() => setFilters(prev => ({ ...prev, startDate: latestMonth.start, endDate: latestMonth.end }))}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
+                  filters.startDate === latestMonth.start && filters.endDate === latestMonth.end
+                    ? 'bg-blue-600 text-white font-semibold shadow-sm'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200 border border-slate-200'
+                }`}
+              >
+                {latestMonth.label}
+              </button>
+            )}
             <button
-              onClick={() => setFilters(prev => ({ ...prev, startDate: '2026-04-01', endDate: '2026-04-10' }))}
+              onClick={() => setFilters(prev => ({ ...prev, startDate: last30Start, endDate: anchorEnd }))}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
-                filters.startDate === '2026-04-01' && filters.endDate === '2026-04-10'
+                filters.startDate === last30Start && filters.endDate === anchorEnd
                   ? 'bg-blue-600 text-white font-semibold shadow-sm'
                   : 'bg-slate-100 text-slate-600 hover:bg-slate-200 border border-slate-200'
               }`}
             >
-              Apr 01 - 10
+              Last 30 Days
             </button>
             <button
-              onClick={() => setFilters(prev => ({ ...prev, startDate: '2026-04-11', endDate: '2026-04-20' }))}
+              onClick={() => setFilters(prev => ({ ...prev, startDate: last90Start, endDate: anchorEnd }))}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
-                filters.startDate === '2026-04-11' && filters.endDate === '2026-04-20'
+                filters.startDate === last90Start && filters.endDate === anchorEnd
                   ? 'bg-blue-600 text-white font-semibold shadow-sm'
                   : 'bg-slate-100 text-slate-600 hover:bg-slate-200 border border-slate-200'
               }`}
             >
-              Apr 11 - 20
+              Last 90 Days
             </button>
-            <button
-              onClick={() => setFilters(prev => ({ ...prev, startDate: '2026-04-21', endDate: '2026-04-30' }))}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
-                filters.startDate === '2026-04-21' && filters.endDate === '2026-04-30'
-                  ? 'bg-blue-600 text-white font-semibold shadow-sm'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200 border border-slate-200'
-              }`}
-            >
-              Apr 21 - 30
-            </button>
+            {availableMonths.length > 0 && (
+              <select
+                value={selectedMonthKey}
+                onChange={e => {
+                  const val = e.target.value;
+                  if (val === 'ALL') {
+                    setFilters(prev => ({ ...prev, startDate: '', endDate: '' }));
+                  } else {
+                    const found = availableMonths.find(m => m.key === val);
+                    if (found) setFilters(prev => ({ ...prev, startDate: found.start, endDate: found.end }));
+                  }
+                }}
+                aria-label="Filter by month"
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 cursor-pointer"
+              >
+                <option value="ALL">All Months ({availableMonths.length})</option>
+                {availableMonths.map(m => (
+                  <option key={m.key} value={m.key}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
         </div>
 

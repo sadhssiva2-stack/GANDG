@@ -68,21 +68,11 @@ const COLORS = ['#2563eb', '#16a34a', '#d97706', '#9333ea', '#dc2626', '#0891b2'
 
 export const Sheet2AnalysisView: React.FC<Sheet2AnalysisViewProps> = ({ mainSheetRecords }) => {
   const [sheet2Url, setSheet2Url] = useState<string>(() => {
-    return localStorage.getItem('cached_sheet2_url') || DEFAULT_SHEET2_URL;
+    const cached = localStorage.getItem('cached_sheet2_url');
+    if (cached && !cached.includes('1Xu_Tknuv4')) return cached;
+    return DEFAULT_SHEET2_URL;
   });
-  const [sheet2Records, setSheet2Records] = useState<TappingRecord[]>(() => {
-    try {
-      const cached = localStorage.getItem('cached_sheet2_data');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch (e) {
-      console.warn('Failed to load cached sheet2 data:', e);
-    }
-    // Default fallback to main records if sheet2 not yet loaded
-    return mainSheetRecords;
-  });
+  const [sheet2Records, setSheet2Records] = useState<TappingRecord[]>(() => mainSheetRecords);
 
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [dataSource, setDataSource] = useState<string>(() => {
@@ -114,7 +104,7 @@ export const Sheet2AnalysisView: React.FC<Sheet2AnalysisViewProps> = ({ mainShee
         setLastSyncedAt(nowStr);
 
         try {
-          localStorage.setItem('cached_sheet2_data', JSON.stringify(result.data));
+          localStorage.removeItem('cached_sheet2_data');
           localStorage.setItem('cached_sheet2_url', targetUrl);
           localStorage.setItem('cached_sheet2_source', sourceLabel);
           localStorage.setItem('cached_sheet2_time', nowStr);
@@ -130,10 +120,12 @@ export const Sheet2AnalysisView: React.FC<Sheet2AnalysisViewProps> = ({ mainShee
   };
 
   useEffect(() => {
-    // Initial fetch if no cached sheet2 data found
-    if (!localStorage.getItem('cached_sheet2_data')) {
-      syncSheet2(sheet2Url);
+    try {
+      localStorage.removeItem('cached_sheet2_data');
+    } catch {
+      // ignore
     }
+    syncSheet2(sheet2Url);
   }, []);
 
   // Compute stats on Sheet 2 data

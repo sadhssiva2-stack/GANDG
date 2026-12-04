@@ -58,7 +58,9 @@ type PurchaseSubTab = 'overview' | 'sites' | 'ledger' | 'a4_report';
 
 export const PurchaseAnalysisView: React.FC = () => {
   const [sheetUrl, setSheetUrl] = useState<string>(() => {
-    return localStorage.getItem('cached_purchase_sheet_url') || DEFAULT_PURCHASE_SHEET_URL;
+    const cached = localStorage.getItem('cached_purchase_sheet_url');
+    if (cached && !cached.includes('1Xu_Tknuv4')) return cached;
+    return DEFAULT_PURCHASE_SHEET_URL;
   });
 
   const [records, setRecords] = useState<PurchaseRecord[]>(() => {
@@ -202,7 +204,7 @@ export const PurchaseAnalysisView: React.FC = () => {
   };
 
   const handleApplyGid = (gid: string) => {
-    const baseUrl = 'https://docs.google.com/spreadsheets/d/1fP398BA_uS896Gj1z-_GfLU9YNSadgNQ1EzSX6E64mE/edit';
+    const baseUrl = 'https://docs.google.com/spreadsheets/d/1Xu_Tknuv4_CtShvb_YScSWbfqks1R47uqdJ_ZXX7ato/edit';
     const newUrl = `${baseUrl}#gid=${gid}`;
     setSheetUrl(newUrl);
     setShowConfigModal(false);
