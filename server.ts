@@ -10,6 +10,45 @@ const PORT = 3000;
 
 app.use(express.json({ limit: "10mb" }));
 
+// Strict CORS allowlist for GitHub Pages / configured frontend origins (never wildcard '*')
+const ALLOWED_CORS_ORIGINS = new Set<string>([
+  "https://sadhssiva2-stack.github.io",
+  "http://localhost:3000",
+  "http://127.0.0.1:3000"
+]);
+if (process.env.APP_URL) {
+  try {
+    ALLOWED_CORS_ORIGINS.add(new URL(process.env.APP_URL).origin);
+  } catch {
+    // Ignore invalid APP_URL
+  }
+}
+if (process.env.ALLOWED_ORIGINS) {
+  for (const entry of process.env.ALLOWED_ORIGINS.split(",")) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    try {
+      ALLOWED_CORS_ORIGINS.add(new URL(trimmed).origin);
+    } catch {
+      // Ignore invalid origin entry
+    }
+  }
+}
+
+app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+  const origin = String(req.headers.origin || "").trim();
+  if (origin && ALLOWED_CORS_ORIGINS.has(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  }
+  if (req.method === "OPTIONS") {
+    return res.status(204).end();
+  }
+  return next();
+});
+
 // ==================== AUTHENTICATION & CATEGORY RBAC ====================
 interface StoredUserRecord {
   id: string;

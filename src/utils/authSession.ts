@@ -135,12 +135,68 @@ export function getDefaultTabsForCategory(category: UserCategory): ActiveTab[] {
 // Optional remote backend URL when static SPA is configured to point at a separate Express host
 const RAW_API_BASE =
   (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_BASE_URL) || '';
-const API_BASE = String(RAW_API_BASE).trim().replace(/\/+$/, '');
+const ENV_API_BASE = String(RAW_API_BASE).trim().replace(/\/+$/, '');
+const API_BASE_OVERRIDE_KEY = 'gandg_api_base_override';
+
+export function validateBackendServerUrl(raw: string): string | null {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const isHttps = parsed.protocol === 'https:';
+    const isLocalHttp =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (!isHttps && !isLocalHttp) return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function getCustomApiBaseUrl(): string {
+  try {
+    const stored = localStorage.getItem(API_BASE_OVERRIDE_KEY) || '';
+    return validateBackendServerUrl(stored) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function getEffectiveApiBaseUrl(): string {
+  return getCustomApiBaseUrl() || ENV_API_BASE;
+}
+
+export function setCustomApiBaseUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    try {
+      localStorage.removeItem(API_BASE_OVERRIDE_KEY);
+    } catch {
+      // Ignore storage error
+    }
+    markBackendUnavailable(false);
+    return '';
+  }
+  const valid = validateBackendServerUrl(trimmed);
+  if (!valid) {
+    throw new Error('Please enter a valid https:// server URL (e.g. https://your-app.run.app).');
+  }
+  try {
+    localStorage.setItem(API_BASE_OVERRIDE_KEY, valid);
+  } catch {
+    // Ignore storage error
+  }
+  markBackendUnavailable(false);
+  return valid;
+}
 
 export function buildApiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
-  return API_BASE ? `${API_BASE}${cleanPath}` : cleanPath;
+  const base = getEffectiveApiBaseUrl();
+  return base ? `${base}${cleanPath}` : cleanPath;
 }
 
 export interface SafeJsonResult<T = any> {
@@ -422,32 +478,22 @@ function requireStaticAdminUser(): AuthUser {
   return memoryStaticUser;
 }
 
+export function resetStaticAuthStore(): void {
+  try {
+    localStorage.removeItem(STATIC_USERS_STORAGE_KEY);
+  } catch {
+    // Ignore storage error
+  }
+  clearAuthToken();
+}
+
 // ==================== AUTH & USER API (SERVER + STATIC FALLBACK) ====================
 
 export async function checkAuthServerStatus(): Promise<{
   backendAvailable: boolean;
   initialized: boolean;
 }> {
-  try {
-    const res = await fetch(buildApiUrl('/api/auth/status'), { cache: 'no-store' });
-    const parsed = await safeReadJson<{ success?: boolean; initialized?: boolean }>(res);
-    if (res.ok && !parsed.isHtml && parsed.data?.success === true) {
-      markBackendUnavailable(false);
-      return {
-        backendAvailable: true,
-        initialized: Boolean(parsed.data.initialized)
-      };
-    }
-    if (isStaticFallbackResponse(res, parsed)) {
-      markBackendUnavailable(true);
-      const users = loadStaticUsers();
-      const hasSuperAdmin = users.some(u => u.category.toLowerCase() === 'super admin');
-      return {
-        backendAvailable: false,
-        initialized: hasSuperAdmin
-      };
-    }
-  } catch {
+  const readStaticStatus = () => {
     markBackendUnavailable(true);
     const users = loadStaticUsers();
     const hasSuperAdmin = users.some(u => u.category.toLowerCase() === 'super admin');
@@ -455,8 +501,22 @@ export async function checkAuthServerStatus(): Promise<{
       backendAvailable: false,
       initialized: hasSuperAdmin
     };
+  };
+
+  try {
+    const res = await fetch(buildApiUrl('/api/auth/status'), { cache: 'no-store' });
+    const parsed = await safeReadJson<{ success?: boolean; initialized?: boolean }>(res);
+    if (res.ok && !parsed.isHtml && parsed.data?.success === true && typeof parsed.data.initialized === 'boolean') {
+      markBackendUnavailable(false);
+      return {
+        backendAvailable: true,
+        initialized: parsed.data.initialized
+      };
+    }
+    return readStaticStatus();
+  } catch {
+    return readStaticStatus();
   }
-  return { backendAvailable: true, initialized: true };
 }
 
 export async function bootstrapSuperAdminAccount(payload: {
