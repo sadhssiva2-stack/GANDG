@@ -1,5 +1,5 @@
 import { DataEntryStore, TappingRecord, PurchaseRecord, JobWorkRecord, MasterDirectory } from '../types';
-import { authFetch } from './authSession';
+import { authFetch, isBackendUnavailable, markBackendUnavailable, safeReadJson } from './authSession';
 
 const LOCAL_STORAGE_KEY = 'gg_data_entry_store_v1';
 
@@ -110,38 +110,44 @@ export function saveLocalDataEntryStore(store: DataEntryStore): void {
 }
 
 export async function fetchServerDataEntryStore(): Promise<DataEntryStore | null> {
+  if (isBackendUnavailable()) {
+    return null;
+  }
   try {
     const res = await authFetch('/api/data-entry');
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        const merged: DataEntryStore = {
-          ...createEmptyDataEntryStore(),
-          ...json.data,
-          masters: normalizeMasterDirectory(json.data?.masters),
-          dailyTappingEntries: Array.isArray(json.data?.dailyTappingEntries) ? json.data.dailyTappingEntries : [],
-          tasks: Array.isArray(json.data?.tasks) ? json.data.tasks : [],
-          materials: Array.isArray(json.data?.materials) ? json.data.materials : [],
-          materialPurchases: Array.isArray(json.data?.materialPurchases) ? json.data.materialPurchases : [],
-          latexPurchases: Array.isArray(json.data?.latexPurchases) ? json.data.latexPurchases : [],
-          scrapPurchases: Array.isArray(json.data?.scrapPurchases) ? json.data.scrapPurchases : [],
-          siteBalanceStocks:
-            json.data?.siteBalanceStocks && typeof json.data.siteBalanceStocks === 'object'
-              ? json.data.siteBalanceStocks
-              : {},
-          staffDetails: Array.isArray(json.data?.staffDetails) ? json.data.staffDetails : [],
-          customJobTypes: Array.isArray(json.data?.customJobTypes) ? json.data.customJobTypes : [],
-          attendanceRecords: Array.isArray(json.data?.attendanceRecords) ? json.data.attendanceRecords : [],
-          attendanceAdvances: Array.isArray(json.data?.attendanceAdvances) ? json.data.attendanceAdvances : [],
-          attendanceIncentives: Array.isArray(json.data?.attendanceIncentives) ? json.data.attendanceIncentives : [],
-          attendanceProfiles:
-            json.data?.attendanceProfiles && typeof json.data.attendanceProfiles === 'object'
-              ? json.data.attendanceProfiles
-              : {}
-        };
-        saveLocalDataEntryStore(merged);
-        return merged;
-      }
+    const parsed = await safeReadJson<{ success?: boolean; data?: any }>(res);
+    if (parsed.isHtml || res.status === 404 || res.status === 405) {
+      markBackendUnavailable(true);
+      return null;
+    }
+    if (res.ok && parsed.data?.success && parsed.data?.data) {
+      const jsonData = parsed.data.data;
+      const merged: DataEntryStore = {
+        ...createEmptyDataEntryStore(),
+        ...jsonData,
+        masters: normalizeMasterDirectory(jsonData?.masters),
+        dailyTappingEntries: Array.isArray(jsonData?.dailyTappingEntries) ? jsonData.dailyTappingEntries : [],
+        tasks: Array.isArray(jsonData?.tasks) ? jsonData.tasks : [],
+        materials: Array.isArray(jsonData?.materials) ? jsonData.materials : [],
+        materialPurchases: Array.isArray(jsonData?.materialPurchases) ? jsonData.materialPurchases : [],
+        latexPurchases: Array.isArray(jsonData?.latexPurchases) ? jsonData.latexPurchases : [],
+        scrapPurchases: Array.isArray(jsonData?.scrapPurchases) ? jsonData.scrapPurchases : [],
+        siteBalanceStocks:
+          jsonData?.siteBalanceStocks && typeof jsonData.siteBalanceStocks === 'object'
+            ? jsonData.siteBalanceStocks
+            : {},
+        staffDetails: Array.isArray(jsonData?.staffDetails) ? jsonData.staffDetails : [],
+        customJobTypes: Array.isArray(jsonData?.customJobTypes) ? jsonData.customJobTypes : [],
+        attendanceRecords: Array.isArray(jsonData?.attendanceRecords) ? jsonData.attendanceRecords : [],
+        attendanceAdvances: Array.isArray(jsonData?.attendanceAdvances) ? jsonData.attendanceAdvances : [],
+        attendanceIncentives: Array.isArray(jsonData?.attendanceIncentives) ? jsonData.attendanceIncentives : [],
+        attendanceProfiles:
+          jsonData?.attendanceProfiles && typeof jsonData.attendanceProfiles === 'object'
+            ? jsonData.attendanceProfiles
+            : {}
+      };
+      saveLocalDataEntryStore(merged);
+      return merged;
     }
   } catch (e) {
     console.warn('Could not load server data entry store:', e);
@@ -154,9 +160,12 @@ export async function persistDataEntryStore(
   options?: { skipAutoSync?: boolean }
 ): Promise<void> {
   saveLocalDataEntryStore(store);
+  if (isBackendUnavailable()) {
+    return;
+  }
   try {
     const endpoint = options?.skipAutoSync ? '/api/data-entry?skipAutoSync=1' : '/api/data-entry';
-    await authFetch(endpoint, {
+    const res = await authFetch(endpoint, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -164,6 +173,9 @@ export async function persistDataEntryStore(
       },
       body: JSON.stringify(store)
     });
+    if (res.status === 404 || res.status === 405 || (res.headers.get('content-type') || '').includes('text/html')) {
+      markBackendUnavailable(true);
+    }
   } catch (e) {
     console.warn('Could not sync data entry store to server:', e);
   }

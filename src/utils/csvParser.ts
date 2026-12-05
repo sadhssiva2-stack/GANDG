@@ -1,8 +1,42 @@
 import Papa from 'papaparse';
 import { TappingRecord, PurchaseRecord, JobWorkRecord, AdvanceRecord, MasterEntityRecord, DailyTappingEntryRecord, LatexPurchaseRecord, ScrapPurchaseRecord, StaffMemberRecord, TaskItem, TaskPriority, TaskStatus, MaterialItem, AttendanceRecord, AttendanceIncentiveRecord, AttendanceEmployeeProfile, AttendanceStatus } from '../types';
-import { authFetch } from './authSession';
+import {
+  authFetch as rawAuthFetch,
+  isBackendUnavailable,
+  markBackendUnavailable,
+  safeReadJson
+} from './authSession';
 import defaultPurchaseData from '../data/defaultPurchaseData.json';
 import defaultJobWorkData from '../data/defaultJobWorkData.json';
+
+async function authFetch(input: string, init?: RequestInit): Promise<Response> {
+  if (isBackendUnavailable()) {
+    return new Response(JSON.stringify({ success: false }), {
+      status: 404,
+      headers: { 'content-type': 'application/json' }
+    });
+  }
+  const res = await rawAuthFetch(input, init);
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (res.status === 404 || res.status === 405 || contentType.includes('text/html')) {
+    markBackendUnavailable(true);
+    return new Response(JSON.stringify({ success: false }), {
+      status: 404,
+      headers: { 'content-type': 'application/json' }
+    });
+  }
+  if (res.ok) {
+    const parsed = await safeReadJson(res.clone());
+    if (parsed.isHtml || parsed.data === null) {
+      markBackendUnavailable(true);
+      return new Response(JSON.stringify({ success: false }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  }
+  return res;
+}
 
 export const MASTER_SPREADSHEET_ID = '1fP398BA_uS896Gj1z-_GfLU9YNSadgNQ1EzSX6E64mE';
 export const DEFAULT_SHEET_URL = `https://docs.google.com/spreadsheets/d/${MASTER_SPREADSHEET_ID}/edit?gid=0#gid=0`;

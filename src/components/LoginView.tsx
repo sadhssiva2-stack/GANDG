@@ -1,9 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { AuthUser } from '../types';
 import {
+  bootstrapSuperAdminAccount,
+  checkAuthServerStatus,
   loginWithCredentials,
-  setAuthToken
+  StaticBootstrapRequiredError
 } from '../utils/authSession';
+import { syncWithAppsScript } from '../utils/appsScriptSync';
+import { userRecordToSheetPayload } from '../utils/userRegiSheetApi';
 import { Eye, EyeOff, Lock, LogIn, TreePine, User } from 'lucide-react';
 
 interface LoginViewProps {
@@ -18,20 +22,20 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, sessionNot
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(sessionNotice || null);
 
-  // First-run Super Admin bootstrap state (only shown if server has zero Super Admin configured)
+  // First-run Super Admin bootstrap state (shown if backend or static browser store has zero Super Admin configured)
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
+  const [isStaticMode, setIsStaticMode] = useState(false);
   const [bootFullName, setBootFullName] = useState('');
 
   useEffect(() => {
     let active = true;
-    fetch('/api/auth/status', { cache: 'no-store' })
-      .then(r => (r.ok ? r.json() : null))
-      .then(json => {
-        if (active && json && json.initialized === false) {
-          setNeedsBootstrap(true);
-        }
-      })
-      .catch(() => {});
+    void checkAuthServerStatus().then(status => {
+      if (!active) return;
+      setIsStaticMode(!status.backendAvailable);
+      if (!status.initialized) {
+        setNeedsBootstrap(true);
+      }
+    });
     return () => {
       active = false;
     };
@@ -56,21 +60,23 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, sessionNot
     setIsSubmitting(true);
     try {
       if (needsBootstrap) {
-        const res = await fetch('/api/auth/bootstrap', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            username: cleanUser,
-            password,
-            fullName: bootFullName.trim() || `${cleanUser} (Super Admin)`
-          })
+        const result = await bootstrapSuperAdminAccount({
+          username: cleanUser,
+          password,
+          fullName: bootFullName.trim() || `${cleanUser} (Super Admin)`
         });
-        const json = await res.json();
-        if (!res.ok || !json.success || !json.token || !json.user) {
-          throw new Error(json.error || 'Could not initialize Super Admin account.');
+        if (result.isStaticMode) {
+          void syncWithAppsScript({
+            action: 'append',
+            sheet: 'userRegi',
+            record: userRecordToSheetPayload({
+              ...result.user,
+              canEdit: true,
+              canDelete: false
+            })
+          });
         }
-        setAuthToken(json.token);
-        onLoginSuccess(json.user as AuthUser);
+        onLoginSuccess(result.user);
         return;
       }
 
@@ -80,7 +86,18 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, sessionNot
       });
       onLoginSuccess(user);
     } catch (err: any) {
-      setError(err instanceof Error ? err.message : 'Sign-in failed. Please check your credentials.');
+      if (
+        err instanceof StaticBootstrapRequiredError ||
+        (err && typeof err === 'object' && err.code === 'STATIC_BOOTSTRAP_REQUIRED')
+      ) {
+        setNeedsBootstrap(true);
+        setIsStaticMode(true);
+        setError(
+          'No Super Admin account is initialized on this browser yet. Enter your Super Admin username and password below and click Initialize Super Admin.'
+        );
+      } else {
+        setError(err instanceof Error ? err.message : 'Sign-in failed. Please check your credentials.');
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -108,7 +125,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, sessionNot
               </h2>
               <p className="text-xs leading-relaxed text-slate-300">
                 {needsBootstrap
-                  ? 'Set up the initial Super Admin credentials to secure estate operations and manage user logins.'
+                  ? isStaticMode
+                    ? 'First-time setup on static web hosting: create your initial Super Admin credentials in this browser to manage estate operations and user accounts.'
+                    : 'Set up the initial Super Admin credentials to secure estate operations and manage user logins.'
                   : 'Sign in with your username and password to access your authorized workspace modules.'}
               </p>
             </div>

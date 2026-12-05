@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { KPIStats } from '../types';
 import { Sparkles, X, Loader2, Bot, CheckCircle, RefreshCw } from 'lucide-react';
-import { authFetch } from '../utils/authSession';
+import { authFetch, isBackendUnavailable, markBackendUnavailable, safeReadJson } from '../utils/authSession';
 
 interface AIInsightsModalProps {
   isOpen: boolean;
@@ -31,6 +31,10 @@ export const AIInsightsModal: React.FC<AIInsightsModalProps> = ({
     setError(null);
 
     try {
+      if (isBackendUnavailable()) {
+        throw new Error('AI Insights requires the backend server with GEMINI_API_KEY configured.');
+      }
+
       const summaryPayload = {
         totalProductionKg: Math.round(stats.totalProductionKg),
         totalLatexKg: Math.round(stats.totalLatexKg),
@@ -53,12 +57,17 @@ export const AIInsightsModal: React.FC<AIInsightsModalProps> = ({
         body: JSON.stringify({ summary: summaryPayload })
       });
 
-      const data = await res.json();
-      if (!res.ok || data.error) {
-        throw new Error(data.error || 'Failed to generate AI insights');
+      const parsed = await safeReadJson<{ insight?: string; error?: string }>(res);
+      if (parsed.isHtml || res.status === 404 || res.status === 405) {
+        markBackendUnavailable(true);
+        throw new Error('AI Insights requires the backend server with GEMINI_API_KEY configured.');
+      }
+      const data = parsed.data;
+      if (!res.ok || !data || data.error) {
+        throw new Error(data?.error || 'Failed to generate AI insights');
       }
 
-      setInsight(data.insight);
+      setInsight(data.insight || '');
     } catch (err: any) {
       setError(err?.message || 'Error generating insights');
     } finally {

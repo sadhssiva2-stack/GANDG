@@ -734,7 +734,7 @@ export default function App() {
         )}
 
         {effectiveActiveTab === 'user_management' && isAdminUser && (
-          <UserManagementView currentUser={currentUser} />
+          <UserManagementView currentUser={currentUser} spreadsheetId={activeSpreadsheetId} />
         )}
 
         {effectiveActiveTab === 'data_entry' && (

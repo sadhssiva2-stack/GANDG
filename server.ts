@@ -256,6 +256,58 @@ function toPublicUser(user: StoredUserRecord) {
   };
 }
 
+function toUserRegiSheetPayload(user: StoredUserRecord) {
+  const pub = toPublicUser(user);
+  return {
+    id: pub.id,
+    username: pub.username,
+    fullName: pub.fullName || pub.username,
+    category: pub.category,
+    status: pub.active ? "Active" : "Disabled",
+    allowedTabs: pub.allowedTabs,
+    allowedTabsText: pub.allowedTabs.join(", "),
+    modulesCount: pub.allowedTabs.length,
+    createdBy: pub.createdBy || "",
+    createdAt: pub.createdAt || new Date().toISOString(),
+    updatedAt: pub.updatedAt || ""
+  };
+}
+
+function scheduleUserRegiAppsScriptSync(
+  action: "append" | "update" | "delete",
+  target: StoredUserRecord | string
+) {
+  const cfgCheck = loadAppsScriptConfig();
+  if (!cfgCheck.autoSync || !cfgCheck.url) return;
+
+  setTimeout(() => {
+    void enqueueAppsScriptSync(async () => {
+      const cfg = loadAppsScriptConfig();
+      if (!cfg.url) return;
+      const bodyPayload =
+        action === "delete"
+          ? { action: "delete", sheet: "userRegi", id: String(target) }
+          : { action, sheet: "userRegi", record: toUserRegiSheetPayload(target as StoredUserRecord) };
+      const res = await callAppsScriptEndpoint(cfg.url, "POST", bodyPayload, 20000);
+      if (res.ok) {
+        const nowIso = new Date().toISOString();
+        if (action === "delete") {
+          delete cfg.syncedRecordIds[`userRegi:${String(target)}`];
+        } else {
+          const rec = target as StoredUserRecord;
+          cfg.syncedRecordIds[`userRegi:${rec.id}`] = nowIso;
+        }
+        cfg.lastSyncedAt = nowIso;
+        cfg.lastSyncStatus = "connected";
+        cfg.lastSyncMessage = `Synced user regi (${action}) to Google Sheets via Apps Script.`;
+        saveAppsScriptConfig(cfg);
+      }
+    }).catch(err => {
+      console.warn("Background user regi Apps Script sync notice:", err);
+    });
+  }, 50);
+}
+
 function signSessionToken(user: StoredUserRecord): string {
   const now = Date.now();
   const payload = {
@@ -551,6 +603,13 @@ app.post("/api/users", requireAdminOrSuperAdmin, (req: AuthenticatedRequest, res
   };
 
   saveUsersStore([newUser, ...users]);
+  const skipAutoSync =
+    req.body?.skipAutoSync === true ||
+    req.query.skipAutoSync === "1" ||
+    req.headers["x-skip-autosync"] === "1";
+  if (!skipAutoSync) {
+    scheduleUserRegiAppsScriptSync("append", newUser);
+  }
   return res.status(201).json({
     success: true,
     user: {
@@ -626,6 +685,13 @@ app.put("/api/users/:id", requireAdminOrSuperAdmin, (req: AuthenticatedRequest, 
 
   users[idx] = updated;
   saveUsersStore(users);
+  const skipAutoSync =
+    req.body?.skipAutoSync === true ||
+    req.query.skipAutoSync === "1" ||
+    req.headers["x-skip-autosync"] === "1";
+  if (!skipAutoSync) {
+    scheduleUserRegiAppsScriptSync("update", updated);
+  }
   return res.json({
     success: true,
     user: {
@@ -651,6 +717,12 @@ app.delete("/api/users/:id", requireAdminOrSuperAdmin, (req: AuthenticatedReques
     return res.status(403).json({ success: false, error: "Super Admin account cannot be deleted." });
   }
   saveUsersStore(users.filter(u => u.id !== targetId));
+  const skipAutoSync =
+    req.query.skipAutoSync === "1" ||
+    req.headers["x-skip-autosync"] === "1";
+  if (!skipAutoSync) {
+    scheduleUserRegiAppsScriptSync("delete", targetId);
+  }
   return res.json({ success: true });
 });
 
@@ -4528,7 +4600,8 @@ const APPS_SCRIPT_BATCH_KEY_BY_SHEET: Record<string, string> = {
   job: "customJobTypes",
   materials: "materials",
   jobWork: "jobWorks",
-  attendance: "attendanceEntries"
+  attendance: "attendanceEntries",
+  userRegi: "userRegistrations"
 };
 
 function serializePendingAttendanceEntries(
@@ -4653,7 +4726,7 @@ function collectPendingAppsScriptBuckets(
   forceResync: boolean = false
 ) {
   const shouldPush = (r: any) => Boolean(r?.id && (forceResync || !cfg.syncedRecordIds[r.id]));
-  const buckets: Array<{ key: string; items: any[]; isJobWork?: boolean }> = [
+  const buckets: Array<{ key: string; items: any[]; isJobWork?: boolean; isUserRegi?: boolean }> = [
     { key: "createdSheet1", items: (store.createdSheet1 || []).filter(shouldPush) },
     { key: "createdSheet2", items: (store.createdSheet2 || []).filter(shouldPush) },
     { key: "createdSheet3", items: (store.createdSheet3 || []).filter(shouldPush) },
@@ -4695,6 +4768,13 @@ function collectPendingAppsScriptBuckets(
     {
       key: "attendanceEntries",
       items: serializePendingAttendanceEntries(store, cfg, forceResync)
+    },
+    {
+      key: "userRegistrations",
+      isUserRegi: true,
+      items: loadUsersStore()
+        .filter(u => u?.id && (forceResync || !cfg.syncedRecordIds[`userRegi:${u.id}`]))
+        .map(u => toUserRegiSheetPayload(u))
     }
   ];
 
@@ -4703,19 +4783,19 @@ function collectPendingAppsScriptBuckets(
 }
 
 function buildAppsScriptBatchChunks(
-  buckets: Array<{ key: string; items: any[]; isJobWork?: boolean }>,
+  buckets: Array<{ key: string; items: any[]; isJobWork?: boolean; isUserRegi?: boolean }>,
   maxItemsPerChunk: number = 20
 ) {
-  const flatItems: Array<{ key: string; item: any; isJobWork?: boolean }> = [];
+  const flatItems: Array<{ key: string; item: any; isJobWork?: boolean; isUserRegi?: boolean }> = [];
   for (const b of buckets) {
     for (const item of b.items) {
-      flatItems.push({ key: b.key, item, isJobWork: b.isJobWork });
+      flatItems.push({ key: b.key, item, isJobWork: b.isJobWork, isUserRegi: b.isUserRegi });
     }
   }
 
   const chunks: Array<{
     payload: Record<string, any>;
-    items: Array<{ item: any; isJobWork?: boolean }>;
+    items: Array<{ item: any; isJobWork?: boolean; isUserRegi?: boolean }>;
   }> = [];
 
   for (let i = 0; i < flatItems.length; i += maxItemsPerChunk) {
@@ -4727,7 +4807,7 @@ function buildAppsScriptBatchChunks(
     }
     chunks.push({
       payload,
-      items: slice.map(s => ({ item: s.item, isJobWork: s.isJobWork }))
+      items: slice.map(s => ({ item: s.item, isJobWork: s.isJobWork, isUserRegi: s.isUserRegi }))
     });
   }
 
@@ -4812,9 +4892,14 @@ async function syncPendingStoreToAppsScript(
             cfg.syncedRecordIds[id] = nowIso;
           });
         } else if (pushedCount > 0) {
-          chunk.items.forEach(({ item, isJobWork }) => {
+          chunk.items.forEach(({ item, isJobWork, isUserRegi }) => {
             if (item?.id) {
-              cfg.syncedRecordIds[isJobWork ? `jobWork:${item.id}` : item.id] = nowIso;
+              const trackKey = isJobWork
+                ? `jobWork:${item.id}`
+                : isUserRegi
+                ? `userRegi:${item.id}`
+                : item.id;
+              cfg.syncedRecordIds[trackKey] = nowIso;
             }
           });
         } else {
@@ -5076,7 +5161,12 @@ app.post("/api/apps-script/sync", async (req, res) => {
         });
         if (singleResult.ok) {
           const nowIso = new Date().toISOString();
-          const trackId = sheet === "jobWork" && single?.id ? `jobWork:${single.id}` : single?.id;
+          const trackId =
+            sheet === "jobWork" && single?.id
+              ? `jobWork:${single.id}`
+              : sheet === "userRegi" && single?.id
+              ? `userRegi:${single.id}`
+              : single?.id;
           if (trackId) cfg.syncedRecordIds[trackId] = nowIso;
           cfg.lastSyncedAt = nowIso;
           cfg.lastSyncStatus = "connected";
@@ -5136,7 +5226,13 @@ app.post("/api/apps-script/sync", async (req, res) => {
         } else {
           chunk.forEach((rec: any) => {
             if (rec?.id) {
-              cfg.syncedRecordIds[sheet === "jobWork" ? `jobWork:${rec.id}` : rec.id] = nowIso;
+              const key =
+                sheet === "jobWork"
+                  ? `jobWork:${rec.id}`
+                  : sheet === "userRegi"
+                  ? `userRegi:${rec.id}`
+                  : rec.id;
+              cfg.syncedRecordIds[key] = nowIso;
             }
           });
         }
@@ -5161,7 +5257,12 @@ app.post("/api/apps-script/sync", async (req, res) => {
 
   const syncOutcome = await enqueueAppsScriptSync(async () => {
     const cfg = loadAppsScriptConfig();
-    const syncTrackId = sheet === "jobWork" && record?.id ? `jobWork:${record.id}` : record?.id;
+    const syncTrackId =
+      sheet === "jobWork" && record?.id
+        ? `jobWork:${record.id}`
+        : sheet === "userRegi" && record?.id
+        ? `userRegi:${record.id}`
+        : record?.id;
     if (syncTrackId && action === "append" && cfg.syncedRecordIds[syncTrackId]) {
       return {
         success: true,
@@ -5181,6 +5282,8 @@ app.post("/api/apps-script/sync", async (req, res) => {
         delete cfg.syncedRecordIds[id];
         if (sheet === "jobWork") {
           delete cfg.syncedRecordIds[`jobWork:${id}`];
+        } else if (sheet === "userRegi") {
+          delete cfg.syncedRecordIds[`userRegi:${id}`];
         }
       }
       cfg.lastSyncedAt = nowIso;
@@ -5336,6 +5439,11 @@ Keep the tone professional, direct, and actionable for estate management.
       error: err?.message || "Failed to generate AI insights."
     });
   }
+});
+
+// Explicit JSON 404 for unknown API routes so clients never receive HTML on /api/*
+app.use("/api", (_req, res) => {
+  return res.status(404).json({ success: false, error: "API endpoint not found." });
 });
 
 async function startServer() {

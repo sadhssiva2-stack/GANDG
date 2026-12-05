@@ -1,7 +1,70 @@
-import { authFetch } from './authSession';
+import {
+  authFetch,
+  isBackendUnavailable,
+  markBackendUnavailable,
+  safeReadJson,
+  SafeJsonResult
+} from './authSession';
+import { loadLocalDataEntryStore } from './dataEntryStore';
 
 export const DEFAULT_APPS_SCRIPT_URL =
   'https://script.google.com/macros/s/AKfycbwl6R_vQMATyZjNy_RFm7kCqP1cXQqZ62KSUF_GxRbis7v4EnmobxDGuNILKa8s7TWG/exec';
+
+const STATIC_AS_CONFIG_KEY = 'gandg_apps_script_config_v1';
+const STATIC_AS_SYNCED_KEY = 'gandg_apps_script_synced_ids_v1';
+
+export type AppsScriptSheetKey =
+  | 'sheet1'
+  | 'sheet2'
+  | 'sheet3'
+  | 'sheet4'
+  | 'supervisor'
+  | 'tapper'
+  | 'state'
+  | 'scheme'
+  | 'district'
+  | 'sector'
+  | 'area'
+  | 'site'
+  | 'tapping'
+  | 'typeOfTapping'
+  | 'dailyTappingEntry'
+  | 'latexPurchase'
+  | 'scrapPurchase'
+  | 'office'
+  | 'taskManagement'
+  | 'job'
+  | 'materials'
+  | 'jobWork'
+  | 'attendance'
+  | 'userRegi';
+
+const APPS_SCRIPT_BATCH_KEY_BY_SHEET: Record<string, string> = {
+  sheet1: 'createdSheet1',
+  sheet2: 'createdSheet2',
+  sheet3: 'createdSheet3',
+  sheet4: 'advances',
+  supervisor: 'supervisors',
+  tapper: 'tappers',
+  state: 'states',
+  scheme: 'schemes',
+  district: 'districts',
+  sector: 'sectors',
+  area: 'areas',
+  site: 'sites',
+  tapping: 'tappings',
+  typeOfTapping: 'typeOfTappings',
+  dailyTappingEntry: 'dailyTappingEntries',
+  latexPurchase: 'latexPurchases',
+  scrapPurchase: 'scrapPurchases',
+  office: 'staffDetails',
+  taskManagement: 'tasks',
+  job: 'customJobTypes',
+  materials: 'materials',
+  jobWork: 'jobWorks',
+  attendance: 'attendanceEntries',
+  userRegi: 'userRegistrations'
+};
 
 export interface AppsScriptConfig {
   url: string;
@@ -29,16 +92,7 @@ export interface AppsScriptSyncResult {
   data?: Record<string, any>;
 }
 
-export async function fetchAppsScriptConfig(): Promise<AppsScriptConfig> {
-  try {
-    const res = await authFetch('/api/apps-script/config', { cache: 'no-store' });
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.config) return json.config as AppsScriptConfig;
-    }
-  } catch (err) {
-    console.warn('Could not load Apps Script config:', err);
-  }
+function defaultAppsScriptConfig(): AppsScriptConfig {
   return {
     url: DEFAULT_APPS_SCRIPT_URL,
     autoSync: true,
@@ -48,76 +102,528 @@ export async function fetchAppsScriptConfig(): Promise<AppsScriptConfig> {
   };
 }
 
-export async function saveAppsScriptConfig(url: string, autoSync: boolean): Promise<AppsScriptConfig> {
-  const res = await authFetch('/api/apps-script/config', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url: url.trim(), autoSync })
-  });
-  const json = await res.json();
-  if (!res.ok || !json.success) {
-    throw new Error(json.error || 'Failed to save Apps Script configuration');
-  }
-  return json.config as AppsScriptConfig;
-}
-
-export async function testAppsScriptConnection(url?: string): Promise<AppsScriptTestResult> {
-  const query = url ? `?url=${encodeURIComponent(url.trim())}` : '';
-  const res = await authFetch(`/api/apps-script/test${query}`, { cache: 'no-store' });
-  const json = await res.json();
-  return json as AppsScriptTestResult;
-}
-
-export async function syncWithAppsScript(payload: {
-  action: 'syncStore' | 'append' | 'update' | 'delete';
-  sheet?: 'sheet1' | 'sheet2' | 'sheet3' | 'sheet4' | 'supervisor' | 'tapper' | 'state' | 'scheme' | 'district' | 'sector' | 'area' | 'site' | 'tapping' | 'typeOfTapping' | 'dailyTappingEntry' | 'latexPurchase' | 'scrapPurchase' | 'office' | 'taskManagement' | 'job' | 'materials' | 'jobWork' | 'attendance';
-  record?: unknown;
-  id?: string;
-  forceResync?: boolean;
-}): Promise<AppsScriptSyncResult> {
+function loadStaticAppsScriptConfig(): AppsScriptConfig {
   try {
-    const res = await authFetch('/api/apps-script/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+    const raw = localStorage.getItem(STATIC_AS_CONFIG_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        ...defaultAppsScriptConfig(),
+        ...parsed,
+        url: typeof parsed?.url === 'string' && parsed.url.trim() ? parsed.url.trim() : DEFAULT_APPS_SCRIPT_URL
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return defaultAppsScriptConfig();
+}
+
+function saveStaticAppsScriptConfig(cfg: AppsScriptConfig): AppsScriptConfig {
+  try {
+    localStorage.setItem(STATIC_AS_CONFIG_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore storage errors
+  }
+  return cfg;
+}
+
+function loadStaticSyncedIds(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(STATIC_AS_SYNCED_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+function saveStaticSyncedIds(map: Record<string, string>): void {
+  try {
+    localStorage.setItem(STATIC_AS_SYNCED_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+function isApiFallbackResponse(res: Response, parsed: SafeJsonResult<any>): boolean {
+  return parsed.isHtml || res.status === 404 || res.status === 405 || (parsed.data === null && !res.ok);
+}
+
+function isSafeScriptUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+async function callDirectAppsScript(
+  targetUrl: string,
+  method: 'GET' | 'POST',
+  body?: unknown,
+  timeoutMs: number = 20000
+): Promise<{
+  ok: boolean;
+  statusCode: number;
+  accessDenied: boolean;
+  data?: any;
+  error?: string;
+}> {
+  if (!isSafeScriptUrl(targetUrl)) {
+    return {
+      ok: false,
+      statusCode: 0,
+      accessDenied: false,
+      error: 'Invalid Apps Script Web App URL.'
+    };
+  }
+  try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    const res = await fetch(targetUrl, {
+      method,
+      redirect: 'follow',
+      cache: 'no-store',
+      ...(method === 'POST'
+        ? {
+            // Use text/plain to prevent CORS preflight OPTIONS failure on Google Apps Script
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify(body || {})
+          }
+        : {}),
+      ...(controller ? { signal: controller.signal } : {})
     });
-    const json = await res.json();
-    return json as AppsScriptSyncResult;
+    if (timer) clearTimeout(timer);
+
+    const parsed = await safeReadJson<any>(res);
+    if (parsed.isHtml) {
+      const lower = parsed.rawText.toLowerCase();
+      const accessDenied =
+        res.status === 401 ||
+        res.status === 403 ||
+        lower.includes('servicelogin') ||
+        lower.includes('accounts.google.com') ||
+        lower.includes('access denied');
+      return {
+        ok: false,
+        statusCode: res.status,
+        accessDenied,
+        error: accessDenied
+          ? 'Google Apps Script access denied. Ensure deployment executes as Me with access set to Anyone.'
+          : 'Apps Script returned HTML instead of JSON. Check the Web App /exec URL.'
+      };
+    }
+
+    if (!res.ok || !parsed.data) {
+      return {
+        ok: false,
+        statusCode: res.status,
+        accessDenied: res.status === 401 || res.status === 403,
+        error: `Apps Script request failed (${res.status}).`
+      };
+    }
+
+    if (parsed.data.success === false) {
+      return {
+        ok: false,
+        statusCode: res.status,
+        accessDenied: false,
+        data: parsed.data,
+        error: parsed.data.error || 'Apps Script returned an error.'
+      };
+    }
+
+    return {
+      ok: true,
+      statusCode: res.status,
+      accessDenied: false,
+      data: parsed.data
+    };
   } catch (err: any) {
     return {
-      success: false,
-      message: err?.message || 'Network error calling Apps Script sync'
+      ok: false,
+      statusCode: 0,
+      accessDenied: false,
+      error: err?.name === 'AbortError' ? 'Apps Script request timed out.' : err?.message || 'Apps Script network error.'
     };
   }
 }
 
+export async function fetchAppsScriptConfig(): Promise<AppsScriptConfig> {
+  if (!isBackendUnavailable()) {
+    try {
+      const res = await authFetch('/api/apps-script/config', { cache: 'no-store' });
+      const parsed = await safeReadJson<{ success?: boolean; config?: AppsScriptConfig }>(res);
+      if (res.ok && !parsed.isHtml && parsed.data?.success && parsed.data.config) {
+        return parsed.data.config;
+      }
+      if (isApiFallbackResponse(res, parsed)) {
+        markBackendUnavailable(true);
+      }
+    } catch (err) {
+      console.warn('Could not load Apps Script config:', err);
+    }
+  }
+  return loadStaticAppsScriptConfig();
+}
+
+export async function saveAppsScriptConfig(url: string, autoSync: boolean): Promise<AppsScriptConfig> {
+  if (!isBackendUnavailable()) {
+    try {
+      const res = await authFetch('/api/apps-script/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: url.trim(), autoSync })
+      });
+      const parsed = await safeReadJson<{ success?: boolean; config?: AppsScriptConfig; error?: string }>(res);
+      if (!isApiFallbackResponse(res, parsed)) {
+        if (!res.ok || !parsed.data?.success || !parsed.data.config) {
+          throw new Error(parsed.data?.error || 'Failed to save Apps Script configuration');
+        }
+        return parsed.data.config;
+      }
+      markBackendUnavailable(true);
+    } catch (err: any) {
+      if (err instanceof Error && !(err instanceof TypeError) && !err.message.includes('fetch')) {
+        throw err;
+      }
+      markBackendUnavailable(true);
+    }
+  }
+
+  const current = loadStaticAppsScriptConfig();
+  return saveStaticAppsScriptConfig({
+    ...current,
+    url: url.trim() || DEFAULT_APPS_SCRIPT_URL,
+    autoSync
+  });
+}
+
+export async function testAppsScriptConnection(url?: string): Promise<AppsScriptTestResult> {
+  if (!isBackendUnavailable()) {
+    try {
+      const query = url ? `?url=${encodeURIComponent(url.trim())}` : '';
+      const res = await authFetch(`/api/apps-script/test${query}`, { cache: 'no-store' });
+      const parsed = await safeReadJson<AppsScriptTestResult>(res);
+      if (!isApiFallbackResponse(res, parsed) && parsed.data) {
+        return parsed.data;
+      }
+      markBackendUnavailable(true);
+    } catch {
+      markBackendUnavailable(true);
+    }
+  }
+
+  const cfg = loadStaticAppsScriptConfig();
+  const targetUrl = (url && url.trim()) || cfg.url;
+  const separator = targetUrl.includes('?') ? '&' : '?';
+  const result = await callDirectAppsScript(`${targetUrl}${separator}sheet=sheet4`, 'GET');
+  const rowCount = result.data?.count ?? (Array.isArray(result.data?.rows) ? result.data.rows.length : undefined);
+
+  if (targetUrl === cfg.url) {
+    saveStaticAppsScriptConfig({
+      ...cfg,
+      lastSyncStatus: result.ok ? 'connected' : result.accessDenied ? 'access_denied' : 'error',
+      lastSyncedAt: result.ok ? new Date().toISOString() : cfg.lastSyncedAt,
+      lastSyncMessage: result.ok
+        ? `Connected to Apps Script Web App (${rowCount ?? 0} Sheet4 rows).`
+        : result.error || 'Connection failed'
+    });
+  }
+
+  return {
+    success: result.ok,
+    connected: result.ok,
+    accessDenied: result.accessDenied,
+    statusCode: result.statusCode,
+    rowCount,
+    message: result.ok
+      ? `Connected! Sheet4 returned ${rowCount ?? 0} row(s).`
+      : result.error || 'Connection failed'
+  };
+}
+
+export async function syncWithAppsScript(payload: {
+  action: 'syncStore' | 'append' | 'update' | 'delete';
+  sheet?: AppsScriptSheetKey;
+  record?: unknown;
+  id?: string;
+  forceResync?: boolean;
+}): Promise<AppsScriptSyncResult> {
+  if (!isBackendUnavailable()) {
+    try {
+      const res = await authFetch('/api/apps-script/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const parsed = await safeReadJson<AppsScriptSyncResult>(res);
+      if (!isApiFallbackResponse(res, parsed) && parsed.data) {
+        return parsed.data;
+      }
+      markBackendUnavailable(true);
+    } catch {
+      markBackendUnavailable(true);
+    }
+  }
+
+  // Static hosting direct Apps Script execution
+  const cfg = loadStaticAppsScriptConfig();
+  const syncedMap = loadStaticSyncedIds();
+
+  if (payload.action === 'syncStore') {
+    const store = loadLocalDataEntryStore();
+    const force = Boolean(payload.forceResync);
+    const notSynced = (id?: string) => !id || force || !syncedMap[id];
+
+    const batchPayload: Record<string, any> = {
+      action: 'syncBatch',
+      createdSheet1: (store.createdSheet1 || []).filter(r => notSynced(r.id)),
+      createdSheet2: (store.createdSheet2 || []).filter(r => notSynced(r.id)),
+      createdSheet3: (store.createdSheet3 || []).filter(r => notSynced(r.id)),
+      advances: (store.advances || []).filter(r => notSynced(r.id)),
+      supervisors: (store.masters?.supervisor || []).filter(r => notSynced(r.id)),
+      tappers: (store.masters?.tapper || []).filter(r => notSynced(r.id)),
+      states: (store.masters?.state || []).filter(r => notSynced(r.id)),
+      schemes: (store.masters?.scheme || []).filter(r => notSynced(r.id)),
+      districts: (store.masters?.district || []).filter(r => notSynced(r.id)),
+      sectors: (store.masters?.sector || []).filter(r => notSynced(r.id)),
+      areas: (store.masters?.area || []).filter(r => notSynced(r.id)),
+      sites: (store.masters?.site || []).filter(r => notSynced(r.id)),
+      tappings: (store.masters?.tapping || []).filter(r => notSynced(r.id)),
+      typeOfTappings: (store.masters?.typeOfTapping || []).filter(r => notSynced(r.id)),
+      dailyTappingEntries: (store.dailyTappingEntries || []).filter(r => notSynced(r.id)),
+      latexPurchases: (store.latexPurchases || []).filter(r => notSynced(r.id)),
+      scrapPurchases: (store.scrapPurchases || []).filter(r => notSynced(r.id)),
+      staffDetails: (store.staffDetails || []).filter(r => notSynced(r.id)),
+      tasks: (store.tasks || []).filter(r => notSynced(r.id)),
+      customJobTypes: (store.customJobTypes || []).filter((jt: any) =>
+        typeof jt === 'string' ? true : notSynced(jt?.id)
+      ),
+      materials: (store.materials || []).filter(r => notSynced(r.id)),
+      jobWorks: (store.createdSheet3 || []).filter(r => !syncedMap[`jobWork:${r.id}`] || force)
+    };
+
+    const totalItems = Object.entries(batchPayload)
+      .filter(([k]) => k !== 'action')
+      .reduce((sum, [, arr]) => sum + (Array.isArray(arr) ? arr.length : 0), 0);
+
+    if (totalItems === 0) {
+      const testRes = await testAppsScriptConnection(cfg.url);
+      return {
+        success: testRes.connected,
+        accessDenied: testRes.accessDenied,
+        pushedCount: 0,
+        message: testRes.connected
+          ? 'All local entries are already synced with Google Sheets.'
+          : testRes.message,
+        config: loadStaticAppsScriptConfig()
+      };
+    }
+
+    const scriptRes = await callDirectAppsScript(cfg.url, 'POST', batchPayload, 30000);
+    const nowIso = new Date().toISOString();
+    if (scriptRes.ok) {
+      const confirmed: string[] = Array.isArray(scriptRes.data?.syncedIds)
+        ? scriptRes.data.syncedIds
+        : [];
+      confirmed.forEach(cid => {
+        if (cid) syncedMap[cid] = nowIso;
+      });
+      saveStaticSyncedIds(syncedMap);
+      const nextCfg = saveStaticAppsScriptConfig({
+        ...cfg,
+        lastSyncedAt: nowIso,
+        lastSyncStatus: 'connected',
+        lastSyncMessage: `Synced ${scriptRes.data?.pushedCount ?? totalItems} record(s) to Google Sheets.`
+      });
+      return {
+        success: true,
+        pushedCount: scriptRes.data?.pushedCount ?? totalItems,
+        message: nextCfg.lastSyncMessage || 'Synced with Google Sheets.',
+        config: nextCfg,
+        data: scriptRes.data
+      };
+    }
+
+    const errCfg = saveStaticAppsScriptConfig({
+      ...cfg,
+      lastSyncStatus: scriptRes.accessDenied ? 'access_denied' : 'error',
+      lastSyncMessage: scriptRes.error || 'Apps Script sync failed.'
+    });
+    return {
+      success: false,
+      accessDenied: scriptRes.accessDenied,
+      pushedCount: 0,
+      message: errCfg.lastSyncMessage || 'Apps Script sync failed.',
+      config: errCfg
+    };
+  }
+
+  const singleRes = await callDirectAppsScript(cfg.url, 'POST', {
+    action: payload.action,
+    sheet: payload.sheet,
+    record: payload.record,
+    id: payload.id
+  });
+  const nowIso = new Date().toISOString();
+  if (singleRes.ok) {
+    const recId = (payload.record as any)?.id || payload.id;
+    if (recId) {
+      const key =
+        payload.sheet === 'jobWork'
+          ? `jobWork:${recId}`
+          : payload.sheet === 'userRegi'
+          ? `userRegi:${recId}`
+          : String(recId);
+      if (payload.action === 'delete') {
+        delete syncedMap[key];
+      } else {
+        syncedMap[key] = nowIso;
+      }
+      saveStaticSyncedIds(syncedMap);
+    }
+    const nextCfg = saveStaticAppsScriptConfig({
+      ...cfg,
+      lastSyncedAt: nowIso,
+      lastSyncStatus: 'connected',
+      lastSyncMessage: `Synced ${payload.sheet || 'data'} (${payload.action}) via Apps Script.`
+    });
+    return {
+      success: true,
+      pushedCount: 1,
+      message: nextCfg.lastSyncMessage || 'Synced via Apps Script.',
+      config: nextCfg,
+      data: singleRes.data
+    };
+  }
+
+  const errCfg = saveStaticAppsScriptConfig({
+    ...cfg,
+    lastSyncStatus: singleRes.accessDenied ? 'access_denied' : 'error',
+    lastSyncMessage: singleRes.error || 'Apps Script sync failed.'
+  });
+  return {
+    success: false,
+    accessDenied: singleRes.accessDenied,
+    pushedCount: 0,
+    message: errCfg.lastSyncMessage || 'Apps Script sync failed.',
+    config: errCfg
+  };
+}
+
 export async function syncBatchWithAppsScript(
-  sheet: 'sheet1' | 'sheet2' | 'sheet3' | 'sheet4' | 'supervisor' | 'tapper' | 'state' | 'scheme' | 'district' | 'sector' | 'area' | 'site' | 'tapping' | 'typeOfTapping' | 'dailyTappingEntry' | 'latexPurchase' | 'scrapPurchase' | 'office' | 'taskManagement' | 'job' | 'materials' | 'jobWork' | 'attendance',
+  sheet: AppsScriptSheetKey,
   records: unknown[],
   mode: 'append' | 'update' = 'append'
 ): Promise<AppsScriptSyncResult> {
   if (!Array.isArray(records) || records.length === 0) {
     return { success: true, pushedCount: 0, message: 'No records to sync.' };
   }
-  try {
-    const res = await authFetch('/api/apps-script/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'batchRecords',
-        sheet,
-        records,
-        mode
-      })
-    });
-    const json = await res.json();
-    return json as AppsScriptSyncResult;
-  } catch (err: any) {
-    return {
-      success: false,
-      message: err?.message || 'Network error calling Apps Script batch sync'
-    };
+
+  if (!isBackendUnavailable()) {
+    try {
+      const res = await authFetch('/api/apps-script/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'batchRecords',
+          sheet,
+          records,
+          mode
+        })
+      });
+      const parsed = await safeReadJson<AppsScriptSyncResult>(res);
+      if (!isApiFallbackResponse(res, parsed) && parsed.data) {
+        return parsed.data;
+      }
+      markBackendUnavailable(true);
+    } catch {
+      markBackendUnavailable(true);
+    }
   }
+
+  const batchKey = APPS_SCRIPT_BATCH_KEY_BY_SHEET[sheet];
+  if (!batchKey) {
+    return { success: false, pushedCount: 0, message: `Unsupported sheet key: ${sheet}` };
+  }
+
+  const cfg = loadStaticAppsScriptConfig();
+  const syncedMap = loadStaticSyncedIds();
+
+  if (records.length === 1) {
+    return syncWithAppsScript({
+      action: mode === 'update' ? 'update' : 'append',
+      sheet,
+      record: records[0]
+    });
+  }
+
+  let totalPushed = 0;
+  const chunkSize = 20;
+  for (let i = 0; i < records.length; i += chunkSize) {
+    const chunk = records.slice(i, i + chunkSize);
+    const res = await callDirectAppsScript(
+      cfg.url,
+      'POST',
+      { action: 'syncBatch', [batchKey]: chunk },
+      30000
+    );
+    if (!res.ok) {
+      const errCfg = saveStaticAppsScriptConfig({
+        ...cfg,
+        lastSyncStatus: res.accessDenied ? 'access_denied' : 'error',
+        lastSyncMessage: res.error || 'Apps Script batch sync failed.'
+      });
+      return {
+        success: false,
+        accessDenied: res.accessDenied,
+        pushedCount: totalPushed,
+        message: errCfg.lastSyncMessage || 'Apps Script batch sync failed.',
+        config: errCfg
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const confirmed: string[] = Array.isArray(res.data?.syncedIds) ? res.data.syncedIds : [];
+    if (confirmed.length > 0) {
+      confirmed.forEach(cid => {
+        if (cid) syncedMap[cid] = nowIso;
+      });
+    } else {
+      chunk.forEach((rec: any) => {
+        if (rec?.id) {
+          const key =
+            sheet === 'jobWork'
+              ? `jobWork:${rec.id}`
+              : sheet === 'userRegi'
+              ? `userRegi:${rec.id}`
+              : String(rec.id);
+          syncedMap[key] = nowIso;
+        }
+      });
+    }
+    saveStaticSyncedIds(syncedMap);
+    totalPushed += chunk.length;
+  }
+
+  const nextCfg = saveStaticAppsScriptConfig({
+    ...cfg,
+    lastSyncedAt: new Date().toISOString(),
+    lastSyncStatus: 'connected',
+    lastSyncMessage: `Synced ${totalPushed} ${sheet} record(s) to Google Sheets.`
+  });
+  return {
+    success: true,
+    pushedCount: totalPushed,
+    message: nextCfg.lastSyncMessage || `Synced ${totalPushed} record(s).`,
+    config: nextCfg
+  };
 }
 
 export async function markAppsScriptSyncedIds(ids: string[]): Promise<void> {
@@ -125,15 +631,30 @@ export async function markAppsScriptSyncedIds(ids: string[]): Promise<void> {
     new Set(ids.map(id => String(id || '').trim()).filter(Boolean))
   );
   if (clean.length === 0) return;
-  try {
-    await authFetch('/api/apps-script/mark-synced', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: clean })
-    });
-  } catch {
-    // non-fatal background metadata update
+
+  if (!isBackendUnavailable()) {
+    try {
+      const res = await authFetch('/api/apps-script/mark-synced', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: clean })
+      });
+      if (res.status === 404 || res.status === 405 || (res.headers.get('content-type') || '').includes('text/html')) {
+        markBackendUnavailable(true);
+      } else {
+        return;
+      }
+    } catch {
+      markBackendUnavailable(true);
+    }
   }
+
+  const syncedMap = loadStaticSyncedIds();
+  const nowIso = new Date().toISOString();
+  clean.forEach(id => {
+    syncedMap[id] = nowIso;
+  });
+  saveStaticSyncedIds(syncedMap);
 }
 
 export const RECOMMENDED_APPS_SCRIPT_CODE = `/**
@@ -280,6 +801,12 @@ const ATTENDANCE_HEADERS = [
   'Status', 'In Time', 'Out Time', 'Worked Minutes', 'Worked Hours',
   'Amount', 'Payment Mode / Role', 'Allowed Off Days', 'Remarks / Reason',
   'Updated By', 'Created At', 'Updated At'
+];
+
+const USER_REGI_SHEET_NAME = 'user regi';
+const USER_REGI_HEADERS = [
+  'ID', 'Username', 'Full Name', 'Category', 'Status',
+  'Allowed Tabs', 'Modules Count', 'Created By', 'Created At', 'Updated At'
 ];
 
 function getSpreadsheet_() {
@@ -516,6 +1043,15 @@ function getOrCreateAttendanceSheet_(ss) {
     ATTENDANCE_SHEET_NAME,
     ['attendance', 'attendance & payroll', 'attendance payroll'],
     ATTENDANCE_HEADERS
+  );
+}
+
+function getOrCreateUserRegiSheet_(ss) {
+  return getOrCreateMasterSheet_(
+    ss,
+    USER_REGI_SHEET_NAME,
+    ['user regi', 'user registration', 'user_regi', 'users'],
+    USER_REGI_HEADERS
   );
 }
 
@@ -1551,6 +2087,77 @@ function upsertAttendanceEntry_(sheet, rec) {
   return { action: 'appended', id: id };
 }
 
+function upsertUserRegi_(sheet, rec) {
+  const id = String(rec.id || ('usr-' + Date.now())).trim();
+  const username = String(rec.username || '').trim();
+  if (!username) return { action: 'skipped', id: id };
+
+  const nowIso = new Date().toISOString();
+  const allowedTabsText = Array.isArray(rec.allowedTabs)
+    ? rec.allowedTabs.join(', ')
+    : String(rec.allowedTabsText || rec.allowedTabs || '').trim();
+  const modulesCount = Array.isArray(rec.allowedTabs)
+    ? rec.allowedTabs.length
+    : (rec.modulesCount !== undefined ? Number(rec.modulesCount) || 0 : (allowedTabsText ? allowedTabsText.split(',').length : 0));
+  const statusText = rec.status === 'Disabled' || rec.active === false ? 'Disabled' : 'Active';
+
+  const fallbackRow = [
+    id,
+    username,
+    String(rec.fullName || username).trim(),
+    String(rec.category || '').trim(),
+    statusText,
+    allowedTabsText,
+    modulesCount,
+    String(rec.createdBy || '').trim(),
+    String(rec.createdAt || nowIso).trim(),
+    String(rec.updatedAt || '').trim()
+  ];
+
+  const lastCol = Math.max(sheet.getLastColumn(), USER_REGI_HEADERS.length);
+  const rawHeaders = sheet.getLastRow() > 0 ? sheet.getRange(1, 1, 1, lastCol).getValues()[0] : USER_REGI_HEADERS;
+  const normHeaders = rawHeaders.map(function (h) { return String(h || '').trim().toLowerCase(); });
+  const valByHeader = {
+    'id': id,
+    'username': username,
+    'user name': username,
+    'full name': String(rec.fullName || username).trim(),
+    'name': String(rec.fullName || username).trim(),
+    'category': String(rec.category || '').trim(),
+    'role': String(rec.category || '').trim(),
+    'status': statusText,
+    'allowed tabs': allowedTabsText,
+    'allowed modules': allowedTabsText,
+    'modules count': modulesCount,
+    'created by': String(rec.createdBy || '').trim(),
+    'created at': String(rec.createdAt || nowIso).trim(),
+    'updated at': String(rec.updatedAt || '').trim()
+  };
+
+  const rowValues = normHeaders.map(function (h, idx) {
+    if (h && Object.prototype.hasOwnProperty.call(valByHeader, h)) {
+      return valByHeader[h];
+    }
+    return idx < fallbackRow.length ? fallbackRow[idx] : '';
+  });
+
+  const lastRow = sheet.getLastRow();
+  if (lastRow > 1) {
+    const rows = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
+    for (let i = 0; i < rows.length; i++) {
+      if (
+        String(rows[i][0] || '').trim() === id ||
+        String(rows[i][1] || '').trim().toLowerCase() === username.toLowerCase()
+      ) {
+        sheet.getRange(i + 2, 1, 1, rowValues.length).setValues([rowValues]);
+        return { action: 'updated', id: id };
+      }
+    }
+  }
+  sheet.appendRow(rowValues);
+  return { action: 'appended', id: id };
+}
+
 function doGet(e) {
   const sheetKey = (e && e.parameter && e.parameter.sheet) ? e.parameter.sheet : 'sheet4';
   const ss = getSpreadsheet_();
@@ -1593,6 +2200,8 @@ function doGet(e) {
     sheet = getOrCreateJobWorkSheet_(ss);
   } else if (sheetKey === 'attendance') {
     sheet = getOrCreateAttendanceSheet_(ss);
+  } else if (sheetKey === 'userRegi') {
+    sheet = getOrCreateUserRegiSheet_(ss);
   } else {
     const gid = CONFIG.GIDS[sheetKey] !== undefined ? CONFIG.GIDS[sheetKey] : CONFIG.GIDS.sheet4;
     sheet = getSheetByGid_(ss, gid);
@@ -1649,6 +2258,7 @@ function doPost(e) {
       const materialsSheet = (body.materials && body.materials.length > 0) ? getOrCreateMaterialsSheet_(ss) : null;
       const jobWorkSheet = (body.jobWorks && body.jobWorks.length > 0) ? getOrCreateJobWorkSheet_(ss) : null;
       const attendanceSheet = (body.attendanceEntries && body.attendanceEntries.length > 0) ? getOrCreateAttendanceSheet_(ss) : null;
+      const userRegiSheet = (body.userRegistrations && body.userRegistrations.length > 0) ? getOrCreateUserRegiSheet_(ss) : null;
 
       (body.createdSheet1 || []).forEach(function (r) {
         const c = appendUniqueSheet1_(s1, r, syncedIds);
@@ -1863,6 +2473,17 @@ function doPost(e) {
           if (res.id) {
             syncedIds[res.id] = new Date().toISOString();
             batchSyncedIds.push(res.id);
+          }
+        });
+      }
+      if (userRegiSheet) {
+        (body.userRegistrations || []).forEach(function (ur) {
+          const res = upsertUserRegi_(userRegiSheet, ur);
+          if (res.action === 'appended' || res.action === 'updated') pushed++;
+          if (res.id) {
+            const urKey = 'userRegi:' + res.id;
+            syncedIds[urKey] = new Date().toISOString();
+            batchSyncedIds.push(urKey);
           }
         });
       }
@@ -2374,6 +2995,35 @@ function doPost(e) {
           }
         }
         return jsonResponse_({ success: false, error: 'Attendance entry ID not found in Attendance sheet' });
+      }
+    }
+
+    if (sheetKey === 'userRegi') {
+      const userRegiSheet = getOrCreateUserRegiSheet_(ss);
+      if (action === 'append' || action === 'update') {
+        const res = upsertUserRegi_(userRegiSheet, body.record || {});
+        if (res.id) {
+          syncedIds['userRegi:' + res.id] = new Date().toISOString();
+          props.setProperty('SYNCED_RECORD_IDS', JSON.stringify(syncedIds));
+        }
+        SpreadsheetApp.flush();
+        return jsonResponse_({ success: true, action: res.action, id: res.id });
+      }
+      if (action === 'delete' && body.id) {
+        const lastRow = userRegiSheet.getLastRow();
+        if (lastRow > 1) {
+          const ids = userRegiSheet.getRange(2, 1, lastRow - 1, 1).getValues();
+          for (let i = 0; i < ids.length; i++) {
+            if (String(ids[i][0] || '').trim() === String(body.id).trim()) {
+              userRegiSheet.deleteRow(i + 2);
+              delete syncedIds['userRegi:' + body.id];
+              props.setProperty('SYNCED_RECORD_IDS', JSON.stringify(syncedIds));
+              SpreadsheetApp.flush();
+              return jsonResponse_({ success: true, deleted: body.id });
+            }
+          }
+        }
+        return jsonResponse_({ success: false, error: 'User ID not found in user regi sheet' });
       }
     }
 

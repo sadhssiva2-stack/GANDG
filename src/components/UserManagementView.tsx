@@ -12,10 +12,31 @@ import {
   updateManagedUser
 } from '../utils/authSession';
 import {
+  clearCachedAccessToken,
+  getGoogleAccessToken,
+  googleSignIn,
+  initGoogleAuth
+} from '../utils/googleAuth';
+import { MASTER_SPREADSHEET_ID } from '../utils/csvParser';
+import {
+  markAppsScriptSyncedIds,
+  RECOMMENDED_APPS_SCRIPT_CODE,
+  syncBatchWithAppsScript,
+  syncWithAppsScript
+} from '../utils/appsScriptSync';
+import {
+  deleteUserRegiRowFromGoogleSheet,
+  upsertUserRegiRowsToGoogleSheet,
+  userRecordToSheetPayload
+} from '../utils/userRegiSheetApi';
+import {
   CheckCircle2,
+  Copy,
   Edit3,
+  FileSpreadsheet,
   KeyRound,
   Layers,
+  Link2,
   Plus,
   RefreshCw,
   Search,
@@ -29,18 +50,29 @@ import {
 
 interface UserManagementViewProps {
   currentUser: AuthUser;
+  spreadsheetId?: string;
 }
 
 const CREATABLE_BUILT_IN_CATEGORIES = BUILT_IN_CATEGORIES.filter(c => c !== 'Super Admin');
 
-export const UserManagementView: React.FC<UserManagementViewProps> = ({ currentUser }) => {
+export const UserManagementView: React.FC<UserManagementViewProps> = ({
+  currentUser,
+  spreadsheetId = MASTER_SPREADSHEET_ID
+}) => {
   const isSuperAdmin = currentUser.category.toLowerCase() === 'super admin';
+  const targetSpreadsheetId = spreadsheetId || MASTER_SPREADSHEET_ID;
 
   const [users, setUsers] = useState<ManagedUserRecord[]>([]);
   const [serverCategories, setServerCategories] = useState<string[]>([...BUILT_IN_CATEGORIES]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
-  const [banner, setBanner] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
+  const [isSyncingSheet, setIsSyncingSheet] = useState(false);
+  const [accessToken, setAccessToken] = useState<string | null>(() => getGoogleAccessToken());
+  const [banner, setBanner] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+    showSheetAction?: boolean;
+  } | null>(null);
 
   // Add / Edit form state
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
@@ -87,6 +119,13 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ currentU
 
   useEffect(() => {
     void loadUsers();
+    const unsub = initGoogleAuth(
+      (_user, token) => setAccessToken(token),
+      () => setAccessToken(getGoogleAccessToken())
+    );
+    return () => {
+      if (typeof unsub === 'function') unsub();
+    };
   }, []);
 
   const effectiveCategory = useMemo(() => {
@@ -128,6 +167,167 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ currentU
     );
   };
 
+  const isGoogleAuthError = (err: unknown): boolean => {
+    const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+    return msg.includes('401') || msg.includes('unauthenticated') || msg.includes('invalid authentication');
+  };
+
+  const syncSingleUserToGoogleSheet = async (
+    userRecord: ManagedUserRecord,
+    mode: 'append' | 'update'
+  ): Promise<{ synced: boolean; message?: string }> => {
+    const token = accessToken || getGoogleAccessToken();
+    if (token) {
+      try {
+        await upsertUserRegiRowsToGoogleSheet(token, [userRecord], targetSpreadsheetId);
+        void markAppsScriptSyncedIds([`userRegi:${userRecord.id}`]);
+        return { synced: true };
+      } catch (err) {
+        if (isGoogleAuthError(err)) {
+          clearCachedAccessToken();
+          setAccessToken(null);
+        }
+        // Fall back to Apps Script
+      }
+    }
+    const res = await syncWithAppsScript({
+      action: mode,
+      sheet: 'userRegi',
+      record: userRecordToSheetPayload(userRecord)
+    });
+    return { synced: res.success, message: res.message };
+  };
+
+  const deleteSingleUserFromGoogleSheet = async (userId: string): Promise<boolean> => {
+    const token = accessToken || getGoogleAccessToken();
+    if (token) {
+      try {
+        await deleteUserRegiRowFromGoogleSheet(token, userId, targetSpreadsheetId);
+        return true;
+      } catch (err) {
+        if (isGoogleAuthError(err)) {
+          clearCachedAccessToken();
+          setAccessToken(null);
+        }
+        // Fall back to Apps Script
+      }
+    }
+    const res = await syncWithAppsScript({
+      action: 'delete',
+      sheet: 'userRegi',
+      id: userId
+    });
+    return res.success;
+  };
+
+  const handleConnectAndSyncToSheet = async (usersToSync?: ManagedUserRecord[]) => {
+    const list = usersToSync && usersToSync.length > 0 ? usersToSync : users;
+    setIsSyncingSheet(true);
+    try {
+      const authRes = await googleSignIn();
+      setAccessToken(authRes.accessToken);
+      if (list.length > 0) {
+        await upsertUserRegiRowsToGoogleSheet(authRes.accessToken, list, targetSpreadsheetId);
+        void markAppsScriptSyncedIds(list.map(u => `userRegi:${u.id}`));
+      }
+      setBanner({
+        tone: 'success',
+        text: `Connected as ${authRes.user.email} and saved ${list.length} account(s) to "user regi" in Google Sheet.`
+      });
+    } catch (err: any) {
+      setBanner({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Google Sign-In failed.',
+        showSheetAction: true
+      });
+    } finally {
+      setIsSyncingSheet(false);
+    }
+  };
+
+  const handleCopyUpdatedAppsScript = async () => {
+    try {
+      await navigator.clipboard.writeText(RECOMMENDED_APPS_SCRIPT_CODE);
+      setBanner({
+        tone: 'success',
+        text: 'Copied updated Apps Script Code.gs (with "user regi" sheet support). Paste it into Google Sheet -> Extensions -> Apps Script and deploy a New version.'
+      });
+    } catch {
+      setBanner({
+        tone: 'error',
+        text: 'Could not copy automatically. Click "Connect Google & Save" to write directly to the "user regi" sheet.'
+      });
+    }
+  };
+
+  const handleSyncAllUsersToSheet = async () => {
+    if (users.length === 0) return;
+    setIsSyncingSheet(true);
+    try {
+      let token = accessToken || getGoogleAccessToken();
+      if (token) {
+        try {
+          await upsertUserRegiRowsToGoogleSheet(token, users, targetSpreadsheetId);
+          void markAppsScriptSyncedIds(users.map(u => `userRegi:${u.id}`));
+          setBanner({
+            tone: 'success',
+            text: `Synced all ${users.length} account(s) to "user regi" in Google Sheet.`
+          });
+          return;
+        } catch (err) {
+          if (isGoogleAuthError(err)) {
+            clearCachedAccessToken();
+            setAccessToken(null);
+            token = null;
+          } else {
+            // Fall back to Apps Script
+          }
+        }
+      }
+
+      const res = await syncBatchWithAppsScript(
+        'userRegi',
+        users.map(userRecordToSheetPayload),
+        'update'
+      );
+      if (res.success) {
+        setBanner({
+          tone: 'success',
+          text: `Synced all ${users.length} account(s) to "user regi" in Google Sheet.`
+        });
+        return;
+      }
+
+      // If Apps Script is not updated with "user regi" yet, sign in with Google directly and write to sheet
+      try {
+        const authRes = await googleSignIn();
+        setAccessToken(authRes.accessToken);
+        await upsertUserRegiRowsToGoogleSheet(authRes.accessToken, users, targetSpreadsheetId);
+        void markAppsScriptSyncedIds(users.map(u => `userRegi:${u.id}`));
+        setBanner({
+          tone: 'success',
+          text: `Connected Google Sheet and synced all ${users.length} account(s) to "user regi".`
+        });
+      } catch (authErr: any) {
+        setBanner({
+          tone: 'error',
+          text:
+            (authErr instanceof Error ? authErr.message : res.message) ||
+            'Could not save to "user regi" in Google Sheet. Connect Google Sheet or deploy updated Apps Script Code.gs.',
+          showSheetAction: true
+        });
+      }
+    } catch (err: any) {
+      setBanner({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Failed to sync user accounts to Google Sheet.',
+        showSheetAction: true
+      });
+    } finally {
+      setIsSyncingSheet(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBanner(null);
@@ -145,14 +345,30 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ currentU
           category: effectiveCategory,
           allowedTabs,
           active,
+          skipAutoSync: true,
           ...(password.trim() ? { password } : {})
         });
-        setUsers(prev => prev.map(u => (u.id === updated.id ? updated : u)));
+        const nextList = users.map(u => (u.id === updated.id ? updated : u));
+        setUsers(nextList);
         setBanner({
           tone: 'success',
-          text: `Updated account "${updated.username}" (${updated.category}).`
+          text: `Updated account "${updated.username}" (${updated.category}). Saving update to "user regi" in Google Sheet...`
         });
         resetForm();
+        void syncSingleUserToGoogleSheet(updated, 'update').then(syncRes => {
+          if (syncRes.synced) {
+            setBanner({
+              tone: 'success',
+              text: `Updated account "${updated.username}" (${updated.category}) and saved to "user regi" in Google Sheet.`
+            });
+          } else {
+            setBanner({
+              tone: 'error',
+              text: `Updated account "${updated.username}" in app, but "user regi" Google Sheet did not update (${syncRes.message || 'Google Sheet not connected'}).`,
+              showSheetAction: true
+            });
+          }
+        });
       } else {
         if (!username.trim() || !password) {
           setBanner({ tone: 'error', text: 'Username and password are required.' });
@@ -165,14 +381,30 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ currentU
           password,
           category: effectiveCategory,
           allowedTabs,
-          active
+          active,
+          skipAutoSync: true
         });
-        setUsers(prev => [created, ...prev]);
+        const nextList = [created, ...users];
+        setUsers(nextList);
         setBanner({
           tone: 'success',
-          text: `Added ${created.category} user "${created.username}".`
+          text: `Added ${created.category} user "${created.username}". Saving to "user regi" in Google Sheet...`
         });
         resetForm();
+        void syncSingleUserToGoogleSheet(created, 'append').then(syncRes => {
+          if (syncRes.synced) {
+            setBanner({
+              tone: 'success',
+              text: `Created ${created.category} user "${created.username}" and saved to "user regi" in Google Sheet.`
+            });
+          } else {
+            setBanner({
+              tone: 'error',
+              text: `Account "${created.username}" was added, but could not write to "user regi" in Google Sheet (${syncRes.message || 'Google authorization or updated Apps Script required'}).`,
+              showSheetAction: true
+            });
+          }
+        });
       }
     } catch (err: any) {
       setBanner({
@@ -209,11 +441,25 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ currentU
   const handleToggleActive = async (u: ManagedUserRecord) => {
     if (!u.canEdit || u.category.toLowerCase() === 'super admin') return;
     try {
-      const updated = await updateManagedUser(u.id, { active: !u.active });
+      const updated = await updateManagedUser(u.id, { active: !u.active, skipAutoSync: true });
       setUsers(prev => prev.map(item => (item.id === updated.id ? updated : item)));
       setBanner({
         tone: 'success',
-        text: `${updated.username} is now ${updated.active ? 'Active' : 'Disabled'}.`
+        text: `${updated.username} is now ${updated.active ? 'Active' : 'Disabled'}. Updating "user regi" in Google Sheet...`
+      });
+      void syncSingleUserToGoogleSheet(updated, 'update').then(syncRes => {
+        if (syncRes.synced) {
+          setBanner({
+            tone: 'success',
+            text: `${updated.username} is now ${updated.active ? 'Active' : 'Disabled'} (updated in "user regi" sheet).`
+          });
+        } else {
+          setBanner({
+            tone: 'error',
+            text: `${updated.username} status updated in app, but "user regi" sheet sync needs Google connection (${syncRes.message || 'not connected'}).`,
+            showSheetAction: true
+          });
+        }
       });
     } catch (err: any) {
       setBanner({
@@ -225,13 +471,22 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ currentU
 
   const handleConfirmDelete = async () => {
     if (!confirmDeleteUser) return;
+    const target = confirmDeleteUser;
     try {
-      await deleteManagedUser(confirmDeleteUser.id);
-      setUsers(prev => prev.filter(u => u.id !== confirmDeleteUser.id));
-      if (editingUserId === confirmDeleteUser.id) resetForm();
+      await deleteManagedUser(target.id, { skipAutoSync: true });
+      setUsers(prev => prev.filter(u => u.id !== target.id));
+      if (editingUserId === target.id) resetForm();
       setBanner({
         tone: 'success',
-        text: `Removed account "${confirmDeleteUser.username}".`
+        text: `Removed account "${target.username}". Updating "user regi" in Google Sheet...`
+      });
+      void deleteSingleUserFromGoogleSheet(target.id).then(deletedInSheet => {
+        if (deletedInSheet) {
+          setBanner({
+            tone: 'success',
+            text: `Removed account "${target.username}" from directory and "user regi" sheet.`
+          });
+        }
       });
     } catch (err: any) {
       setBanner({
@@ -380,6 +635,30 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ currentU
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={() => void handleConnectAndSyncToSheet()}
+            disabled={isSyncingSheet}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold disabled:opacity-50 whitespace-nowrap ${
+              accessToken
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100/70'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+            title="Authorize Google Sheets so account registrations save directly into the 'user regi' sheet"
+          >
+            <Link2 className="w-3.5 h-3.5" />
+            <span>{accessToken ? 'Google Sheet Connected' : 'Connect Google Sheet'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleSyncAllUsersToSheet()}
+            disabled={isSyncingSheet || users.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-blue-200 bg-blue-50/70 hover:bg-blue-100/70 text-xs font-semibold text-blue-700 disabled:opacity-50 whitespace-nowrap"
+            title="Sync all registered accounts to the 'user regi' page in Google Sheet"
+          >
+            <FileSpreadsheet className={`w-3.5 h-3.5 ${isSyncingSheet ? 'animate-pulse' : ''}`} />
+            <span>{isSyncingSheet ? 'Syncing Sheet...' : 'Sync to "user regi" Sheet'}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setShowPasswordModal(true)}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 whitespace-nowrap"
           >
@@ -400,21 +679,44 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ currentU
 
       {banner && (
         <div
-          className={`px-4 py-3 rounded-xl border text-xs font-medium flex items-center justify-between gap-3 ${
+          className={`px-4 py-3 rounded-xl border text-xs font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
             banner.tone === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
               : 'bg-rose-50 border-rose-200 text-rose-900'
           }`}
         >
           <span>{banner.text}</span>
-          <button
-            type="button"
-            onClick={() => setBanner(null)}
-            className="p-1 rounded hover:bg-black/5"
-            aria-label="Dismiss notification"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {banner.showSheetAction && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleConnectAndSyncToSheet()}
+                  disabled={isSyncingSheet}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold disabled:opacity-50 whitespace-nowrap"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Connect Google &amp; Save to &quot;user regi&quot;</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyUpdatedAppsScript()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy Code.gs</span>
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setBanner(null)}
+              className="p-1 rounded hover:bg-black/5"
+              aria-label="Dismiss notification"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
