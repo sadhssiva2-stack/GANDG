@@ -123,9 +123,11 @@ import {
 } from '../utils/officeSheetApi';
 import {
   attendanceProfileToSheetPayload,
+  deleteAttendanceRowFromGoogleSheet,
   readAttendanceFromGoogleSheet,
   upsertAttendanceRowsToGoogleSheet
 } from '../utils/attendanceSheetApi';
+import { normalizeEmployeeName } from '../utils/attendancePayroll';
 import { printReportElement } from '../utils/pdfGenerator';
 import {
   syncWithAppsScript,
@@ -707,9 +709,28 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
         const entries = Object.entries(remoteProfiles);
         if (entries.length === 0) return;
 
+        const activeIds = new Set<string>(loadedRows.map(r => r.id));
+        const activeNames = new Set<string>(
+          loadedRows.map(r => normalizeEmployeeName(r.name)).filter(Boolean)
+        );
+        (store.staffDetails || []).forEach(s => {
+          if (s.id) activeIds.add(s.id);
+          const n = normalizeEmployeeName(s.name);
+          if (n) activeNames.add(n);
+        });
+        const isKnown = (empId: string, empName?: string) =>
+          activeIds.has(empId) || activeNames.has(normalizeEmployeeName(empName || ''));
+
         const nextProfiles = { ...(store.attendanceProfiles || {}) };
         let mutated = false;
+        Object.keys(nextProfiles).forEach(empId => {
+          if (!isKnown(empId, nextProfiles[empId]?.employeeName)) {
+            delete nextProfiles[empId];
+            mutated = true;
+          }
+        });
         entries.forEach(([empId, prof]) => {
+          if (!isKnown(empId, prof?.employeeName)) return;
           const prev = nextProfiles[empId];
           if (!prev || (prof.updatedAt || '') > (prev.updatedAt || '')) {
             nextProfiles[empId] = prof;
@@ -3943,14 +3964,52 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
       }
 
       const currentLocal = Array.isArray(store.staffDetails) ? store.staffDetails : [];
-      if (currentLocal.some(s => s.id === target.id)) {
+      const currentProfiles =
+        store.attendanceProfiles && typeof store.attendanceProfiles === 'object'
+          ? store.attendanceProfiles
+          : {};
+      const targetNorm = normalizeEmployeeName(target.name);
+      const removedProfileIds: string[] = [];
+      const nextProfiles = { ...currentProfiles };
+      Object.entries(nextProfiles).forEach(([profEmpId, prof]) => {
+        if (
+          profEmpId === target.id ||
+          (targetNorm && normalizeEmployeeName(prof?.employeeName || '') === targetNorm)
+        ) {
+          removedProfileIds.push(profEmpId);
+          delete nextProfiles[profEmpId];
+        }
+      });
+
+      const hasLocalMatch = currentLocal.some(s => s.id === target.id);
+      if (hasLocalMatch || removedProfileIds.length > 0) {
         onUpdateStore(
           {
             ...store,
-            staffDetails: currentLocal.filter(s => s.id !== target.id)
+            ...(hasLocalMatch ? { staffDetails: currentLocal.filter(s => s.id !== target.id) } : {}),
+            ...(removedProfileIds.length > 0 ? { attendanceProfiles: nextProfiles } : {})
           },
           { skipAutoSync: true }
         );
+      }
+
+      const profileRowIdsToDelete = Array.from(
+        new Set([`prof-${target.id}`, ...removedProfileIds.map(id => `prof-${id}`)])
+      );
+      for (const profRowId of profileRowIdsToDelete) {
+        try {
+          if (accessToken) {
+            await deleteAttendanceRowFromGoogleSheet(accessToken, profRowId, spreadsheetId);
+          } else {
+            await syncWithAppsScript({
+              action: 'delete',
+              sheet: 'attendance',
+              id: profRowId
+            });
+          }
+        } catch {
+          // Best-effort cleanup of deleted employee's Payroll Profile row
+        }
       }
 
       if (editingStaffId === target.id) {

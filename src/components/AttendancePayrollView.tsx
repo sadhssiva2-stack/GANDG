@@ -188,7 +188,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
   const syncInFlightRef = useRef<Promise<void>>(Promise.resolve());
 
   const mergeRemoteAttendanceIntoStore = useCallback(
-    async (remote: ParsedAttendanceSheetData) => {
+    async (remote: ParsedAttendanceSheetData, loadedOffice?: StaffMemberRecord[] | null) => {
       const current = storeRef.current;
       let mutated = false;
       const remoteIds: string[] = [];
@@ -226,9 +226,44 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
         }
       });
 
+      const hasAuthoritativeOffice = Array.isArray(loadedOffice) && loadedOffice.length > 0;
+      const activeEmpIds = new Set<string>();
+      const activeEmpNames = new Set<string>();
+      if (hasAuthoritativeOffice) {
+        loadedOffice.forEach(s => {
+          if (s.id) activeEmpIds.add(s.id);
+          const n = normalizeEmployeeName(s.name);
+          if (n) activeEmpNames.add(n);
+        });
+        (current.staffDetails || []).forEach(s => {
+          if (s.id) activeEmpIds.add(s.id);
+          const n = normalizeEmployeeName(s.name);
+          if (n) activeEmpNames.add(n);
+        });
+      }
+
+      const isKnownEmployeeProfile = (empId: string, profName?: string) => {
+        if (!hasAuthoritativeOffice) return true;
+        if (activeEmpIds.has(empId)) return true;
+        const norm = normalizeEmployeeName(profName || '');
+        return Boolean(norm && activeEmpNames.has(norm));
+      };
+
       const nextProfiles = { ...(current.attendanceProfiles || {}) };
+      if (hasAuthoritativeOffice) {
+        Object.keys(nextProfiles).forEach(empId => {
+          if (!isKnownEmployeeProfile(empId, nextProfiles[empId]?.employeeName)) {
+            delete nextProfiles[empId];
+            mutated = true;
+          }
+        });
+      }
+
       Object.entries(remote.attendanceProfiles || {}).forEach(([empId, prof]) => {
         remoteIds.push(`prof-${empId}`);
+        if (!isKnownEmployeeProfile(empId, prof?.employeeName)) {
+          return;
+        }
         const prev = nextProfiles[empId];
         if (!prev || (prof.updatedAt || '') > (prev.updatedAt || '')) {
           nextProfiles[empId] = prof;
@@ -321,7 +356,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
         };
       }
       if (remoteAttendance) {
-        await mergeRemoteAttendanceIntoStore(remoteAttendance);
+        await mergeRemoteAttendanceIntoStore(remoteAttendance, loadedStaff);
       }
     } catch {
       // Keep local data on network failure
@@ -1321,9 +1356,13 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
           return attendanceAdvanceToSheetPayload(a, emp?.id, currentUser.username);
         }),
         ...attendanceIncentives.map(inc => attendanceIncentiveToSheetPayload(inc)),
-        ...Object.values(attendanceProfiles).map(p =>
-          attendanceProfileToSheetPayload(p, currentUser.username)
-        ),
+        ...Object.values(attendanceProfiles)
+          .filter(
+            p =>
+              empById.has(p.employeeId) ||
+              employees.some(e => normalizeEmployeeName(e.name) === normalizeEmployeeName(p.employeeName))
+          )
+          .map(p => attendanceProfileToSheetPayload(p, currentUser.username)),
         ...allEmployeesPayrollSummaries.map(s =>
           monthlyPayrollSummaryToSheetPayload(s, currentUser.username)
         )

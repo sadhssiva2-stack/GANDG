@@ -238,27 +238,8 @@ export function resolveAttendanceEmployees(
   (officeStaff || []).forEach(emp => upsert(emp, 'office'));
   (localStaff || []).forEach(emp => upsert(emp, 'local'));
 
-  // Ensure any profile-only employees also appear
-  Object.values(profiles || {}).forEach(profile => {
-    const key = normalizeEmployeeName(profile.employeeName);
-    if (!key || mergedMap.has(key)) return;
-    mergedMap.set(key, {
-      id: profile.employeeId,
-      name: profile.employeeName.trim(),
-      role: profile.role || '',
-      department: profile.department || '',
-      phone: '',
-      email: '',
-      joiningDate: '',
-      monthlySalary: Number(profile.monthlySalary) || 0,
-      allowedOffDays:
-        profile.allowedOffDays !== undefined ? Math.max(0, Number(profile.allowedOffDays) || 0) : 2,
-      allowedOffSource: 'payroll_profile',
-      status: profile.status || 'Active',
-      source: 'local'
-    });
-  });
-
+  // Only employees present in Office Staff (Google Sheet) or pending local Staff Details
+  // appear in Attendance & Payroll. Orphan Payroll Profile rows from deleted staff are ignored.
   return Array.from(mergedMap.values()).sort((a, b) => a.name.localeCompare(b.name));
 }
 
