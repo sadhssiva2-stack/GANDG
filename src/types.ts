@@ -484,6 +484,7 @@ export interface StaffMemberRecord {
   address: string;
   joiningDate: string;
   salary: number;
+  allowedOffDays?: number;
   status: 'Active' | 'Inactive';
   remarks: string;
   createdAt: string;

@@ -16,6 +16,7 @@ export interface ResolvedAttendanceEmployee {
   joiningDate: string;
   monthlySalary: number;
   allowedOffDays: number;
+  allowedOffSource?: 'office_sheet' | 'payroll_profile' | 'local_staff' | 'default';
   status: 'Active' | 'Inactive';
   source: 'office' | 'local';
 }
@@ -38,10 +39,10 @@ export interface EmployeeMonthlyPayrollSummary {
   halfDays: number;
   presentDays: number; // fullPresentDays + halfDays * 0.5
   offDays: number;
-  extraOffDays: number; // 0 (no salary deduction for Off days given to employees)
+  extraOffDays: number; // max(0, offDays - allowedOffDays)
   absentDays: number;
   unmarkedDays: number;
-  deductibleDays: number; // absentDays + halfDays * 0.5
+  deductibleDays: number; // extraOffDays + absentDays + halfDays * 0.5
   totalWorkedMinutes: number;
   baseSalary: number;
   deductSalary: number;
@@ -122,13 +123,24 @@ export function resolveAttendanceEmployees(
   profiles: Record<string, AttendanceEmployeeProfile> = {}
 ): ResolvedAttendanceEmployee[] {
   const mergedMap = new Map<string, ResolvedAttendanceEmployee>();
+  const authoritativeOfficeOffKeys = new Set<string>();
+
+  const findLatestProfile = (empId: string, normName: string): AttendanceEmployeeProfile | undefined => {
+    const direct = profiles[empId];
+    const matchesByName = Object.values(profiles || {}).filter(
+      p => p && normalizeEmployeeName(p.employeeName) === normName
+    );
+    const candidates = direct ? [direct, ...matchesByName.filter(p => p !== direct)] : matchesByName;
+    if (candidates.length === 0) return undefined;
+    return candidates.reduce((best, cur) =>
+      (cur.updatedAt || '') > (best.updatedAt || '') ? cur : best
+    );
+  };
 
   const upsert = (emp: StaffMemberRecord, source: 'office' | 'local') => {
     const key = normalizeEmployeeName(emp.name);
     if (!key) return;
-    const profile =
-      profiles[emp.id] ||
-      Object.values(profiles).find(p => normalizeEmployeeName(p.employeeName) === key);
+    const profile = findLatestProfile(emp.id, key);
 
     const existing = mergedMap.get(key);
     const isOfficeSource = source === 'office';
@@ -149,6 +161,50 @@ export function resolveAttendanceEmployees(
           : sheetSalary || existing?.monthlySalary || 0;
     }
 
+    const hasStaffAllowedOff =
+      emp.allowedOffDays !== undefined &&
+      emp.allowedOffDays !== null &&
+      Number.isFinite(Number(emp.allowedOffDays));
+    const staffAllowedOff = hasStaffAllowedOff
+      ? Math.max(0, Number(emp.allowedOffDays))
+      : undefined;
+    const profileAllowedOff =
+      profile?.allowedOffDays !== undefined && Number.isFinite(Number(profile.allowedOffDays))
+        ? Math.max(0, Number(profile.allowedOffDays))
+        : undefined;
+
+    if (isOfficeSource && staffAllowedOff !== undefined) {
+      authoritativeOfficeOffKeys.add(key);
+    }
+
+    let resolvedAllowedOff = 2;
+    let resolvedAllowedOffSource: ResolvedAttendanceEmployee['allowedOffSource'] = 'default';
+
+    if (isOfficeSource) {
+      if (staffAllowedOff !== undefined) {
+        resolvedAllowedOff = staffAllowedOff;
+        resolvedAllowedOffSource = 'office_sheet';
+      } else if (profileAllowedOff !== undefined) {
+        resolvedAllowedOff = profileAllowedOff;
+        resolvedAllowedOffSource = 'payroll_profile';
+      } else if (existing?.allowedOffDays !== undefined) {
+        resolvedAllowedOff = existing.allowedOffDays;
+        resolvedAllowedOffSource = existing.allowedOffSource || 'default';
+      }
+    } else if (authoritativeOfficeOffKeys.has(key) && existing) {
+      resolvedAllowedOff = existing.allowedOffDays;
+      resolvedAllowedOffSource = existing.allowedOffSource || 'office_sheet';
+    } else if (staffAllowedOff !== undefined) {
+      resolvedAllowedOff = staffAllowedOff;
+      resolvedAllowedOffSource = 'local_staff';
+    } else if (profileAllowedOff !== undefined) {
+      resolvedAllowedOff = profileAllowedOff;
+      resolvedAllowedOffSource = 'payroll_profile';
+    } else if (existing?.allowedOffDays !== undefined) {
+      resolvedAllowedOff = existing.allowedOffDays;
+      resolvedAllowedOffSource = existing.allowedOffSource || 'default';
+    }
+
     const resolved: ResolvedAttendanceEmployee = {
       id: existing?.id || emp.id,
       name: (existingIsOffice ? existing.name : emp.name).trim(),
@@ -166,10 +222,8 @@ export function resolveAttendanceEmployees(
       email: (existingIsOffice ? existing.email : emp.email) || emp.email || existing?.email || '',
       joiningDate: (existingIsOffice ? existing.joiningDate : emp.joiningDate) || emp.joiningDate || existing?.joiningDate || '',
       monthlySalary: resolvedSalary,
-      allowedOffDays:
-        profile?.allowedOffDays !== undefined
-          ? Math.max(0, Number(profile.allowedOffDays) || 0)
-          : existing?.allowedOffDays ?? 2,
+      allowedOffDays: resolvedAllowedOff,
+      allowedOffSource: resolvedAllowedOffSource,
       status: isOfficeSource
         ? emp.status || existing?.status || 'Active'
         : existingIsOffice
@@ -180,7 +234,7 @@ export function resolveAttendanceEmployees(
     mergedMap.set(key, resolved);
   };
 
-  // Load remote office sheet staff first so Office Salary column is authoritative
+  // Load remote office sheet staff first so Office Salary & Allowed Off columns are authoritative
   (officeStaff || []).forEach(emp => upsert(emp, 'office'));
   (localStaff || []).forEach(emp => upsert(emp, 'local'));
 
@@ -199,6 +253,7 @@ export function resolveAttendanceEmployees(
       monthlySalary: Number(profile.monthlySalary) || 0,
       allowedOffDays:
         profile.allowedOffDays !== undefined ? Math.max(0, Number(profile.allowedOffDays) || 0) : 2,
+      allowedOffSource: 'payroll_profile',
       status: profile.status || 'Active',
       source: 'local'
     });
@@ -277,8 +332,8 @@ export function calculateEmployeeMonthlyPayroll(params: {
   }
 
   const presentDays = fullPresentDays + halfDays * 0.5;
-  const extraOffDays = 0; // If Off is given to employees, no salary deduction applies
-  const deductibleDays = absentDays + halfDays * 0.5;
+  const extraOffDays = Math.max(0, offDays - allowedOffDays);
+  const deductibleDays = extraOffDays + absentDays + halfDays * 0.5;
   const rawDeductSalary = deductibleDays * perDaySalary;
   const deductSalary = Math.min(baseSalary, Math.round(rawDeductSalary * 100) / 100);
 

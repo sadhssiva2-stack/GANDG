@@ -229,7 +229,7 @@ export function monthlyPayrollSummaryToSheetPayload(
   const roleDept = [summary.employee.role || '', summary.employee.department || '']
     .filter(Boolean)
     .join(' | ');
-  const breakdown = `Base: ${summary.baseSalary} | Present: ${summary.presentDays} | Off: ${summary.offDays} (Paid) | Absent: ${summary.absentDays} | Deduct: ${summary.deductSalary} | Incentive: ${summary.incentiveAmount} | Advance: ${summary.lessAdvanceSalary} | Net: ${summary.netSalary}`;
+  const breakdown = `Base: ${summary.baseSalary} | Present: ${summary.presentDays} | Off: ${summary.offDays}/${summary.allowedOffDays} (Extra: ${summary.extraOffDays}) | Absent: ${summary.absentDays} | Deduct: ${summary.deductSalary} | Incentive: ${summary.incentiveAmount} | Advance: ${summary.lessAdvanceSalary} | Net: ${summary.netSalary}`;
   return {
     id: `pay-${summary.month}-${summary.employee.id}`,
     entryType: 'Monthly Payroll',
@@ -372,7 +372,8 @@ export function parseAttendanceSheetMatrix(rows: string[][]): ParsedAttendanceSh
     if (entryTypeRaw.includes('profile') || id.startsWith('prof-')) {
       const [rolePart, deptPart] = modeOrRole.split('|').map(s => s.trim());
       const rawAllowed = String(cols[idxAllowedOff] || '').trim();
-      const allowedOff = rawAllowed !== '' ? Math.max(0, Number(rawAllowed) || 0) : 2;
+      const parsedAllowed = parseFloat(rawAllowed.replace(/[^0-9.-]/g, ''));
+      const allowedOff = rawAllowed !== '' && Number.isFinite(parsedAllowed) ? Math.max(0, parsedAllowed) : 2;
       const rawAmount = String(cols[idxAmount] || '').trim();
       attendanceProfiles[empId] = {
         employeeId: empId,

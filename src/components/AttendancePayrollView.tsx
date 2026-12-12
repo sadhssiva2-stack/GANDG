@@ -26,7 +26,12 @@ import {
   fetchLiveAttendanceData,
   fetchLiveOfficeStaffRecords
 } from '../utils/csvParser';
-import { getGoogleAccessToken } from '../utils/googleAuth';
+import {
+  clearCachedAccessToken,
+  getGoogleAccessToken,
+  googleSignIn,
+  initGoogleAuth
+} from '../utils/googleAuth';
 import {
   readOfficeStaffFromGoogleSheet,
   updateOfficeStaffInGoogleSheet
@@ -45,6 +50,7 @@ import {
 } from '../utils/attendanceSheetApi';
 import {
   markAppsScriptSyncedIds,
+  RECOMMENDED_APPS_SCRIPT_CODE,
   syncBatchWithAppsScript,
   syncWithAppsScript
 } from '../utils/appsScriptSync';
@@ -129,6 +135,9 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
 
   const [officeStaff, setOfficeStaff] = useState<StaffMemberRecord[]>([]);
   const [isLoadingStaff, setIsLoadingStaff] = useState<boolean>(false);
+  const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(() => getGoogleAccessToken());
+  const [isSyncingOfficeOffCol, setIsSyncingOfficeOffCol] = useState<boolean>(false);
+  const [copiedAppsScript, setCopiedAppsScript] = useState<boolean>(false);
   const [statusBanner, setStatusBanner] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
 
   // Bulk Daily Marking Defaults
@@ -246,6 +255,18 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
     [onUpdateStore]
   );
 
+  useEffect(() => {
+    const unsubscribe = initGoogleAuth(
+      (_user, token) => {
+        setGoogleAccessToken(token);
+      },
+      () => {
+        setGoogleAccessToken(null);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
   const loadOfficeStaff = useCallback(async (force: boolean = false) => {
     const now = Date.now();
     if (!force && now - lastStaffFetchAtRef.current < 15000) {
@@ -314,7 +335,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
   }, [loadOfficeStaff, syncTrigger]);
 
   useEffect(() => {
-    if (subTab === 'consolidated') {
+    if (subTab === 'consolidated' || subTab === 'daily') {
       void loadOfficeStaff(false);
     }
   }, [subTab, loadOfficeStaff]);
@@ -383,6 +404,11 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
   const employees = useMemo(
     () => resolveAttendanceEmployees(officeStaff, store.staffDetails || [], attendanceProfiles),
     [officeStaff, store.staffDetails, attendanceProfiles]
+  );
+
+  const officeMissingAllowedOffColumn = useMemo(
+    () => officeStaff.length > 0 && officeStaff.every(s => s.allowedOffDays === undefined),
+    [officeStaff]
   );
 
   const departmentsList = useMemo(() => {
@@ -1078,6 +1104,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
         address: existingOffice?.address || '',
         joiningDate: empJoiningDate,
         salary: salaryNum,
+        allowedOffDays: allowedOffNum,
         status: empStatus,
         remarks: existingOffice?.remarks || '',
         createdAt: existingOffice?.createdAt || now,
@@ -1086,11 +1113,13 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       };
 
       let officeSynced = false;
+      let officeHasAllowedOffCol = false;
       const token = getGoogleAccessToken();
       if (token) {
         try {
           await updateOfficeStaffInGoogleSheet(token, updatedOfficeRecord, spreadsheetId);
           officeSynced = true;
+          officeHasAllowedOffCol = true;
         } catch {
           // Fall back to Apps Script
         }
@@ -1102,6 +1131,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
           record: updatedOfficeRecord
         });
         officeSynced = scriptRes.success;
+        officeHasAllowedOffCol = Boolean(scriptRes.data?.hasOfficeAllowedOff);
       }
 
       setOfficeStaff(prev => {
@@ -1111,10 +1141,29 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
           : [updatedOfficeRecord, ...prev];
       });
 
+      const resolvedEmpForSummary: ResolvedAttendanceEmployee = {
+        ...editingEmployee,
+        name: cleanName,
+        role: empRole.trim(),
+        department: empDept.trim(),
+        phone: empPhone.trim(),
+        joiningDate: empJoiningDate,
+        monthlySalary: salaryNum,
+        allowedOffDays: allowedOffNum,
+        status: empStatus,
+        allowedOffSource: officeHasAllowedOffCol ? 'office_sheet' : 'payroll_profile'
+      };
       const attSynced = await syncAttendancePayloads([
         attendanceProfileToSheetPayload(
           { ...nextProfile, monthlySalary: salaryNum },
           currentUser.username
+        ),
+        buildSummaryPayloadForEmployee(
+          resolvedEmpForSummary,
+          selectedMonth,
+          attendanceRecords,
+          mergedAdvances,
+          attendanceIncentives
         )
       ]);
 
@@ -1128,9 +1177,9 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       setShowEmployeeModal(false);
       setStatusBanner({
         tone: 'success',
-        text: officeSynced
+        text: officeHasAllowedOffCol
           ? `${cleanName} updated in Google Sheet (Office & Attendance pages) with salary ${formatCurrency(salaryNum)} (${allowedOffNum} paid off days/month).`
-          : `${cleanName} updated (${formatCurrency(salaryNum)}). Click Sync Sheet to refresh from Office Sheet.`
+          : `${cleanName} saved with ${allowedOffNum} paid off days/month in Payroll Profile. Sign in with Google or update Code.gs to add the "Allowed Off Days" column to the Office page.`
       });
       return;
     }
@@ -1150,6 +1199,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
         phone: empPhone.trim(),
         joiningDate: empJoiningDate,
         salary: salaryNum,
+        allowedOffDays: allowedOffNum,
         status: empStatus,
         updatedAt: now
       };
@@ -1164,6 +1214,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
         address: '',
         joiningDate: empJoiningDate,
         salary: salaryNum,
+        allowedOffDays: allowedOffNum,
         status: empStatus,
         remarks: 'Added from Attendance & Payroll',
         createdAt: now,
@@ -1180,7 +1231,30 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
     storeRef.current = nextStore;
     void onUpdateStore(nextStore, { skipAutoSync: true });
     setShowEmployeeModal(false);
-    queueAttendanceSyncPayloads([attendanceProfileToSheetPayload(nextProfile, currentUser.username)], 150);
+    const localSummaryPayload = buildSummaryPayloadForEmployee(
+      {
+        id: empId,
+        name: cleanName,
+        role: empRole.trim(),
+        department: empDept.trim(),
+        phone: empPhone.trim(),
+        email: editingEmployee?.email || '',
+        joiningDate: empJoiningDate,
+        monthlySalary: salaryNum,
+        allowedOffDays: allowedOffNum,
+        allowedOffSource: 'payroll_profile',
+        status: empStatus,
+        source: editingEmployee?.source || 'local'
+      },
+      selectedMonth,
+      attendanceRecords,
+      mergedAdvances,
+      attendanceIncentives
+    );
+    queueAttendanceSyncPayloads(
+      [attendanceProfileToSheetPayload(nextProfile, currentUser.username), localSummaryPayload],
+      150
+    );
     setStatusBanner({
       tone: 'success',
       text: `${cleanName} saved with monthly salary ${formatCurrency(salaryNum)} (${allowedOffNum} paid off days/month).`
@@ -1272,6 +1346,64 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
     }
   };
 
+  const handleAddAllowedOffColumnToOfficeSheet = async () => {
+    setIsSyncingOfficeOffCol(true);
+    try {
+      let token = getGoogleAccessToken();
+      if (!token) {
+        const res = await googleSignIn();
+        token = res.accessToken;
+        setGoogleAccessToken(token);
+      }
+      if (!token) {
+        setStatusBanner({ tone: 'error', text: 'Google sign-in did not complete. Please try again.' });
+        return;
+      }
+
+      const freshOfficeRows = await readOfficeStaffFromGoogleSheet(token, spreadsheetId);
+      const resolvedById = new Map(employees.map(e => [e.id, e]));
+      const resolvedByName = new Map(employees.map(e => [normalizeEmployeeName(e.name), e]));
+
+      let updatedCount = 0;
+      for (const row of freshOfficeRows) {
+        if (row.allowedOffDays === undefined) {
+          const matched = resolvedById.get(row.id) || resolvedByName.get(normalizeEmployeeName(row.name));
+          const targetAllowedOff = matched?.allowedOffDays !== undefined ? matched.allowedOffDays : 2;
+          await updateOfficeStaffInGoogleSheet(
+            token,
+            {
+              ...row,
+              allowedOffDays: targetAllowedOff,
+              updatedAt: row.updatedAt || new Date().toISOString()
+            },
+            spreadsheetId
+          );
+          updatedCount += 1;
+        }
+      }
+
+      await loadOfficeStaff(true);
+      setStatusBanner({
+        tone: 'success',
+        text:
+          updatedCount > 0
+            ? `Added "Allowed Off Days" column to the Office page and updated ${updatedCount} employee record(s).`
+            : 'Verified "Allowed Off Days" column on the Office page.'
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('401') || msg.toLowerCase().includes('unauthenticated')) {
+        clearCachedAccessToken();
+        setGoogleAccessToken(null);
+        setStatusBanner({ tone: 'error', text: 'Google session expired. Please sign in again.' });
+      } else {
+        setStatusBanner({ tone: 'error', text: msg || 'Could not update Office page in Google Sheets.' });
+      }
+    } finally {
+      setIsSyncingOfficeOffCol(false);
+    }
+  };
+
   const handleExportConsolidatedCsv = () => {
     const headers = [
       'Employee Name',
@@ -1355,8 +1487,8 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
             </h2>
           </div>
           <p className="text-xs text-slate-500 mt-1 tabular-nums">
-            {formatMonthLabel(selectedMonth)} · {monthDaysCount} calendar days · Off days paid (no salary deduction) ·{' '}
-            {defaultWorkingBasis} working days salary basis (Monthly Salary ÷ {defaultWorkingBasis})
+            {formatMonthLabel(selectedMonth)} · {monthDaysCount} calendar days · Paid Off limit per Staff Details (excess Off deducted) ·{' '}
+            {defaultWorkingBasis} working days default basis (Monthly Salary ÷ (Days − Allowed Off))
           </p>
         </div>
 
@@ -1413,6 +1545,49 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {/* Office Sheet Missing Allowed Off Column Banner */}
+      {officeMissingAllowedOffColumn && (
+        <div className="no-print bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950">
+          <div className="space-y-0.5">
+            <p className="font-semibold">
+              &quot;Allowed Off Days&quot; column is not on the Office page of your Google Sheet yet
+            </p>
+            <p className="text-amber-800">
+              Currently showing fallback defaults (2/month) unless saved per employee. Sign in with Google to add the Allowed Off Days column to all {officeStaff.length} staff rows automatically, or copy &amp; redeploy the updated Code.gs.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard
+                  ?.writeText(RECOMMENDED_APPS_SCRIPT_CODE)
+                  .then(() => {
+                    setCopiedAppsScript(true);
+                    window.setTimeout(() => setCopiedAppsScript(false), 2500);
+                  })
+                  .catch(() => {});
+              }}
+              className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-950 font-semibold whitespace-nowrap"
+            >
+              {copiedAppsScript ? 'Copied Code.gs!' : 'Copy Updated Code.gs'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleAddAllowedOffColumnToOfficeSheet()}
+              disabled={isSyncingOfficeOffCol}
+              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold whitespace-nowrap"
+            >
+              {isSyncingOfficeOffCol
+                ? 'Updating Office Sheet...'
+                : googleAccessToken
+                ? 'Add Allowed Off Column to Office Sheet'
+                : 'Sign in with Google & Sync Office Column'}
+            </button>
+          </div>
         </div>
       )}
 
@@ -1613,7 +1788,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                 G AND G RUBBERS · Consolidated Monthly Salary Sheet
               </h3>
               <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                {formatMonthLabel(selectedMonth)} · {monthDaysCount} Days · Off Days Paid (No Deduction) · Working Basis {defaultWorkingBasis} Days · Click any employee to inspect daily In/Out logs &amp; individual salary slip
+                {formatMonthLabel(selectedMonth)} · {monthDaysCount} Days · Allowed Off per Staff Details = Paid (excess Off deducted) · Click any employee to inspect daily In/Out logs &amp; individual salary slip
               </p>
             </div>
 
@@ -1701,9 +1876,24 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                         </td>
                         <td
                           className="px-3 py-3 text-right tabular-nums whitespace-nowrap"
-                          title="Off given to employee (no salary deduction)"
+                          title={`Allowed ${row.allowedOffDays} off/month (${
+                            row.employee.allowedOffSource === 'office_sheet'
+                              ? 'From Office Sheet'
+                              : row.employee.allowedOffSource === 'payroll_profile'
+                              ? 'From Payroll Profile'
+                              : row.employee.allowedOffSource === 'local_staff'
+                              ? 'From Staff Details'
+                              : 'Default — Office sheet has no Allowed Off column yet'
+                          })${row.extraOffDays > 0 ? ` · ${row.extraOffDays} extra off deducted` : ' · Within allowed limit'}`}
                         >
-                          <span className="text-slate-700">{row.offDays}</span>
+                          <span className={row.extraOffDays > 0 ? 'font-semibold text-amber-700' : 'text-slate-700'}>
+                            {row.offDays} / {row.allowedOffDays}
+                          </span>
+                          {row.extraOffDays > 0 && (
+                            <span className="ml-1 text-[11px] font-semibold text-rose-600">
+                              (+{row.extraOffDays} ded)
+                            </span>
+                          )}
                         </td>
                         <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
                           <span className={row.absentDays > 0 ? 'font-semibold text-rose-700' : 'text-slate-600'}>
@@ -1919,7 +2109,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                           {emp.name}
                         </button>
                         <div className="text-[11px] text-slate-500 tabular-nums">
-                          {emp.role || 'Staff'} · {formatCurrency(emp.monthlySalary)}/mo
+                          {emp.role || 'Staff'} · {formatCurrency(emp.monthlySalary)}/mo · {emp.allowedOffDays} off/mo
                         </div>
                       </td>
 
@@ -2000,6 +2190,14 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
 
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openEditEmployeeModal(emp)}
+                            className="p-1 rounded text-slate-400 hover:text-blue-600 hover:bg-blue-50"
+                            title="Edit Employee Salary & Allowed Off Days"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => openEmployeeModalDetail(emp.id, 'daily_logs')}
@@ -2201,7 +2399,8 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                     : ''}{' '}
                   · {formatMonthLabel(selectedPayrollSummary.month)} · Base Salary{' '}
                   {formatCurrency(selectedPayrollSummary.baseSalary)} (1-Day Rate{' '}
-                  {formatCurrency(selectedPayrollSummary.perDaySalary)})
+                  {formatCurrency(selectedPayrollSummary.perDaySalary)}) · Allowed Off:{' '}
+                  {selectedPayrollSummary.allowedOffDays} days/mo
                 </p>
               </div>
 
@@ -2266,11 +2465,24 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                       </strong>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Off Given (Paid)</span>
+                      <span className="text-slate-500 block">Off / Allowed</span>
                       <strong className="text-sm text-slate-900 tabular-nums">
-                        {selectedPayrollSummary.offDays}{' '}
-                        {selectedPayrollSummary.offDays === 1 ? 'day' : 'days'}
+                        {selectedPayrollSummary.offDays} / {selectedPayrollSummary.allowedOffDays}
+                        {selectedPayrollSummary.extraOffDays > 0 && (
+                          <span className="ml-1 text-xs text-rose-600">
+                            (+{selectedPayrollSummary.extraOffDays} ded)
+                          </span>
+                        )}
                       </strong>
+                      <span className="text-[10px] text-slate-500 block">
+                        {selectedPayrollSummary.employee.allowedOffSource === 'office_sheet'
+                          ? 'From Office Sheet'
+                          : selectedPayrollSummary.employee.allowedOffSource === 'payroll_profile'
+                          ? 'From Payroll Profile'
+                          : selectedPayrollSummary.employee.allowedOffSource === 'local_staff'
+                          ? 'From Staff Details'
+                          : 'Default (no Office col)'}
+                      </span>
                     </div>
                     <div>
                       <span className="text-slate-500 block">Absent</span>
@@ -2330,7 +2542,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                         onClick={() => openEditEmployeeModal(selectedPayrollSummary.employee)}
                         className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
                       >
-                        Edit Salary ({formatCurrency(selectedPayrollSummary.baseSalary)})
+                        Edit Salary / Off ({formatCurrency(selectedPayrollSummary.baseSalary)})
                       </button>
                     </div>
                   </div>
@@ -2549,10 +2761,15 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                       </strong>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Off Given (Paid)</span>
+                      <span className="text-slate-500 block">Off / Allowed</span>
                       <strong className="text-base text-slate-900 tabular-nums">
-                        {selectedPayrollSummary.offDays}
+                        {selectedPayrollSummary.offDays} / {selectedPayrollSummary.allowedOffDays}
                       </strong>
+                      {selectedPayrollSummary.extraOffDays > 0 && (
+                        <span className="block text-[11px] font-medium text-rose-700 tabular-nums">
+                          {selectedPayrollSummary.extraOffDays} excess off
+                        </span>
+                      )}
                     </div>
                     <div>
                       <span className="text-slate-500 block">Half Days</span>
@@ -2621,13 +2838,18 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                         Deductions
                       </div>
                       <div className="divide-y divide-slate-100 text-xs">
-                        <div className="flex items-center justify-between px-4 py-2.5">
+                        <div className="flex items-center justify-between px-4 py-2.5 gap-2">
                           <span className="text-slate-700">
-                            Absent &amp; Half-Day Deduction ({selectedPayrollSummary.deductibleDays} day
+                            Excess Off &amp; Absent Deduction ({selectedPayrollSummary.deductibleDays} day
                             {selectedPayrollSummary.deductibleDays === 1 ? '' : 's'} ×{' '}
                             {formatCurrency(selectedPayrollSummary.perDaySalary)})
+                            {selectedPayrollSummary.extraOffDays > 0 && (
+                              <span className="block text-[11px] text-rose-600 tabular-nums">
+                                Includes {selectedPayrollSummary.extraOffDays} excess off beyond {selectedPayrollSummary.allowedOffDays} allowed
+                              </span>
+                            )}
                           </span>
-                          <span className="font-semibold text-rose-700 tabular-nums">
+                          <span className="font-semibold text-rose-700 tabular-nums shrink-0">
                             -{formatCurrency(selectedPayrollSummary.deductSalary)}
                           </span>
                         </div>
@@ -3001,7 +3223,8 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                   type="number"
                   required
                   min="0"
-                  max="10"
+                  max="31"
+                  step="0.5"
                   value={empAllowedOff}
                   onChange={e => setEmpAllowedOff(e.target.value)}
                   className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg tabular-nums focus:outline-none focus:border-blue-600"

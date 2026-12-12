@@ -149,6 +149,10 @@ function saveStaticSyncedIds(map: Record<string, string>): void {
   }
 }
 
+export function getEffectiveAppsScriptUrl(): string {
+  return loadStaticAppsScriptConfig().url || DEFAULT_APPS_SCRIPT_URL;
+}
+
 function isApiFallbackResponse(res: Response, parsed: SafeJsonResult<any>): boolean {
   return parsed.isHtml || res.status === 404 || res.status === 405 || (parsed.data === null && !res.ok);
 }
@@ -763,7 +767,7 @@ const OFFICE_SHEET_NAME = 'Office';
 const OFFICE_HEADERS = [
   'ID', 'Employee Name', 'Role / Designation', 'Department', 'Phone Number',
   'Email', 'Address', 'Joining Date', 'Salary', 'Status',
-  'Remarks', 'Created At', 'Updated At'
+  'Remarks', 'Created At', 'Updated At', 'Allowed Off Days'
 ];
 
 const TASK_MANAGEMENT_SHEET_NAME = 'Task Management';
@@ -1737,30 +1741,91 @@ function upsertScrapPurchase_(sheet, rec) {
   return { action: 'appended', id: id };
 }
 
+function isOfficeAllowedOffHeader_(header) {
+  const k = String(header || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!k) return false;
+  const exactList = [
+    'allowed off days', 'allowed off', 'allowed off days / month', 'allowed off / month',
+    'paid off days', 'paid off', 'off days / month', 'off days/month',
+    'off / month', 'off/month', 'off days', 'off day', 'monthly off',
+    'no. of off', 'no of off', 'no. of off days', 'no of off days',
+    'off limit', 'allowed leave', 'allowed leaves', 'paid leave', 'paid leaves',
+    'leave allowed', 'off'
+  ];
+  if (exactList.indexOf(k) >= 0) return true;
+  const containsList = [
+    'allowed off', 'paid off', 'off days', 'off day', 'off / month', 'off/month',
+    'monthly off', 'no. of off', 'no of off', 'off limit', 'allowed leave', 'paid leave', 'leave allowed'
+  ];
+  return containsList.some(function (c) { return k.indexOf(c) >= 0; });
+}
+
 function upsertOfficeStaff_(sheet, rec) {
   const id = rec.id || ('staff-' + Date.now());
   const name = String(rec.name || '').trim();
   if (!name) return { action: 'skipped', id: id };
-  const rowValues = [
-    id,
-    name,
-    rec.role || '',
-    rec.department || '',
-    rec.phone || '',
-    rec.email || '',
-    rec.address || '',
-    rec.joiningDate || '',
-    Number(rec.salary) || 0,
-    rec.status === 'Inactive' ? 'Inactive' : 'Active',
-    rec.remarks || '',
-    rec.createdAt || new Date().toISOString(),
-    rec.updatedAt || ''
-  ];
+
+  const rawColsCount = sheet.getLastColumn() || OFFICE_HEADERS.length;
+  let headerRow = sheet.getLastRow() > 0
+    ? sheet.getRange(1, 1, 1, rawColsCount).getValues()[0].map(function (h) { return String(h || '').trim(); })
+    : OFFICE_HEADERS.slice();
+  while (headerRow.length > 0 && !headerRow[headerRow.length - 1]) {
+    headerRow.pop();
+  }
+  if (headerRow.length === 0) headerRow = OFFICE_HEADERS.slice();
+
+  const hasAllowedOff = headerRow.some(function (h) {
+    return isOfficeAllowedOffHeader_(h);
+  });
+  if (!hasAllowedOff) {
+    const nextColIdx = headerRow.length + 1;
+    sheet.getRange(1, nextColIdx).setValue('Allowed Off Days').setFontWeight('bold');
+    headerRow.push('Allowed Off Days');
+  }
+
+  const allowedOffVal =
+    rec.allowedOffDays !== undefined && rec.allowedOffDays !== null && rec.allowedOffDays !== '' && !isNaN(Number(rec.allowedOffDays))
+      ? Math.max(0, Number(rec.allowedOffDays))
+      : 2;
+
+  const rowValues = headerRow.map(function (h) {
+    const k = String(h || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (k === 'id') return id;
+    if (k === 'employee name' || k === 'staff name' || k === 'name') return name;
+    if (k.indexOf('role') >= 0 || k.indexOf('designation') >= 0 || k === 'position') return rec.role || '';
+    if (k.indexOf('department') >= 0 || k === 'dept') return rec.department || '';
+    if (k.indexOf('phone') >= 0 || k.indexOf('mobile') >= 0 || k.indexOf('contact') >= 0) return rec.phone || '';
+    if (k.indexOf('email') >= 0 || k.indexOf('e-mail') >= 0) return rec.email || '';
+    if (k === 'address') return rec.address || '';
+    if (k.indexOf('joining') >= 0 || k.indexOf('join date') >= 0 || k === 'doj') return rec.joiningDate || '';
+    if (k.indexOf('salary') >= 0 || k.indexOf('wage') >= 0 || k === 'pay') return Number(rec.salary) || 0;
+    if (isOfficeAllowedOffHeader_(k)) return allowedOffVal;
+    if (k === 'status') return rec.status === 'Inactive' ? 'Inactive' : 'Active';
+    if (k.indexOf('remark') >= 0 || k.indexOf('note') >= 0) return rec.remarks || '';
+    if (k.indexOf('created') >= 0) return rec.createdAt || new Date().toISOString();
+    if (k.indexOf('updated') >= 0) return rec.updatedAt || '';
+    return '';
+  });
+
   const lastRow = sheet.getLastRow();
   if (lastRow > 1) {
-    const ids = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
-    for (let i = 0; i < ids.length; i++) {
-      if (String(ids[i][0]).trim() === String(id).trim()) {
+    const normHeaders = headerRow.map(function (h) { return h.toLowerCase(); });
+    const idCol = Math.max(0, normHeaders.indexOf('id'));
+    let nameCol = normHeaders.indexOf('employee name');
+    if (nameCol < 0) nameCol = normHeaders.indexOf('staff name');
+    if (nameCol < 0) nameCol = normHeaders.indexOf('name');
+    if (nameCol < 0) nameCol = 1;
+
+    const existingRows = sheet.getRange(2, 1, lastRow - 1, Math.max(idCol + 1, nameCol + 1)).getValues();
+    for (let i = 0; i < existingRows.length; i++) {
+      if (String(existingRows[i][idCol]).trim() === String(id).trim()) {
+        sheet.getRange(i + 2, 1, 1, rowValues.length).setValues([rowValues]);
+        return { action: 'updated', id: id };
+      }
+    }
+    const nameLower = name.toLowerCase();
+    for (let i = 0; i < existingRows.length; i++) {
+      if (String(existingRows[i][nameCol]).trim().toLowerCase() === nameLower) {
         sheet.getRange(i + 2, 1, 1, rowValues.length).setValues([rowValues]);
         return { action: 'updated', id: id };
       }
@@ -2490,7 +2555,7 @@ function doPost(e) {
 
       props.setProperty('SYNCED_RECORD_IDS', JSON.stringify(syncedIds));
       SpreadsheetApp.flush();
-      return jsonResponse_({ success: true, pushedCount: pushed, syncedIds: batchSyncedIds, hasTypeOfTapping: true });
+      return jsonResponse_({ success: true, pushedCount: pushed, syncedIds: batchSyncedIds, hasTypeOfTapping: true, hasOfficeAllowedOff: true });
     }
 
     if (sheetKey === 'supervisor') {
@@ -2865,7 +2930,7 @@ function doPost(e) {
           props.setProperty('SYNCED_RECORD_IDS', JSON.stringify(syncedIds));
         }
         SpreadsheetApp.flush();
-        return jsonResponse_({ success: true, action: res.action, id: res.id });
+        return jsonResponse_({ success: true, action: res.action, id: res.id, hasOfficeAllowedOff: true });
       }
       if (action === 'delete' && body.id) {
         const lastRow = officeSheet.getLastRow();

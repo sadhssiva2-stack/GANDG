@@ -3218,6 +3218,20 @@ app.get("/api/scrap-purchase-data", async (req, res) => {
   }
 });
 
+const OFFICE_ALLOWED_OFF_EXACT = [
+  "allowed off days", "allowed off", "allowed off days / month", "allowed off / month",
+  "paid off days", "paid off", "off days / month", "off days/month",
+  "off / month", "off/month", "off days", "off day", "monthly off",
+  "no. of off", "no of off", "no. of off days", "no of off days",
+  "off limit", "allowed leave", "allowed leaves", "paid leave", "paid leaves",
+  "leave allowed", "off"
+];
+
+const OFFICE_ALLOWED_OFF_CONTAINS = [
+  "allowed off", "paid off", "off days", "off day", "off / month", "off/month",
+  "monthly off", "no. of off", "no of off", "off limit", "allowed leave", "paid leave", "leave allowed"
+];
+
 function parseOfficeStaffCsvRows(csvText: string) {
   const cleaned = cleanCsvText(csvText);
   if (!cleaned) return [];
@@ -3242,8 +3256,8 @@ function parseOfficeStaffCsvRows(csvText: string) {
       headers.some(h => h.includes("salary") || h.includes("wage")));
   if (!looksLikeOffice) return [];
 
-  const findCol = (candidates: string[], fallbackIdx: number) => {
-    const exact = headers.findIndex(h => candidates.some(c => h === c));
+  const findCol = (candidates: string[], fallbackIdx: number, exactOnly: string[] = []) => {
+    const exact = headers.findIndex(h => candidates.some(c => h === c) || exactOnly.some(c => h === c));
     if (exact >= 0) return exact;
     const inc = headers.findIndex(h => candidates.some(c => h.includes(c)));
     return inc >= 0 ? inc : fallbackIdx;
@@ -3262,6 +3276,7 @@ function parseOfficeStaffCsvRows(csvText: string) {
   const idxRemarks = findCol(["remarks", "remark", "note", "notes"], 10);
   const idxCreated = findCol(["created at", "created"], 11);
   const idxUpdated = findCol(["updated at", "updated"], 12);
+  const idxAllowedOff = findCol(OFFICE_ALLOWED_OFF_CONTAINS, -1, OFFICE_ALLOWED_OFF_EXACT);
 
   const records: any[] = [];
   for (let i = 1; i < lines.length; i++) {
@@ -3272,6 +3287,8 @@ function parseOfficeStaffCsvRows(csvText: string) {
     const rawJoining = idxJoiningDate >= 0 ? (cols[idxJoiningDate] || "").trim() : "";
     const joiningDate = rawJoining ? (parseDateToIso(rawJoining) || rawJoining) : "";
     const rawSalary = idxSalary >= 0 ? (cols[idxSalary] || "").replace(/[^0-9.-]/g, "") : "";
+    const rawAllowedOff = idxAllowedOff >= 0 ? (cols[idxAllowedOff] || "").replace(/[^0-9.-]/g, "") : "";
+    const parsedAllowedOff = rawAllowedOff ? parseFloat(rawAllowedOff) : NaN;
     const rawStatus = idxStatus >= 0 ? (cols[idxStatus] || "").trim().toLowerCase() : "";
 
     records.push({
@@ -3284,6 +3301,7 @@ function parseOfficeStaffCsvRows(csvText: string) {
       address: idxAddress >= 0 ? (cols[idxAddress] || "").trim() : "",
       joiningDate,
       salary: parseFloat(rawSalary) || 0,
+      ...(Number.isFinite(parsedAllowedOff) ? { allowedOffDays: Math.max(0, parsedAllowedOff) } : {}),
       status: rawStatus.includes("inactive") ? "Inactive" : "Active",
       remarks: idxRemarks >= 0 ? (cols[idxRemarks] || "").trim() : "",
       createdAt: idxCreated >= 0 && cols[idxCreated] ? cols[idxCreated].trim() : new Date().toISOString(),
@@ -3294,18 +3312,19 @@ function parseOfficeStaffCsvRows(csvText: string) {
   return records.reverse();
 }
 
-function pickOfficeRowField(row: Record<string, any>, candidates: string[]): any {
+function pickOfficeRowField(row: Record<string, any>, candidates: string[], exactOnly: string[] = []): any {
   const keys = Object.keys(row || {});
-  for (const c of candidates) {
+  const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
+  for (const c of [...candidates, ...exactOnly]) {
     const cLower = c.toLowerCase();
-    const exactKey = keys.find(k => k.trim().toLowerCase() === cLower);
+    const exactKey = keys.find(k => norm(k) === cLower);
     if (exactKey !== undefined && row[exactKey] !== undefined && row[exactKey] !== null && String(row[exactKey]).trim() !== "") {
       return row[exactKey];
     }
   }
   for (const c of candidates) {
     const cLower = c.toLowerCase();
-    const incKey = keys.find(k => k.trim().toLowerCase().includes(cLower));
+    const incKey = keys.find(k => norm(k).includes(cLower));
     if (incKey !== undefined && row[incKey] !== undefined && row[incKey] !== null && String(row[incKey]).trim() !== "") {
       return row[incKey];
     }
@@ -3348,6 +3367,8 @@ app.get("/api/office-staff-data", async (req, res) => {
                 const rawJoining = String(pickOfficeRowField(row, ["Joining Date", "Join Date", "DOJ"])).trim();
                 const rawStatus = String(pickOfficeRowField(row, ["Status"])).trim().toLowerCase();
                 const rawSalary = pickOfficeRowField(row, ["Salary", "Total Salary", "Monthly Salary", "Basic Salary", "Gross Salary", "Wage", "Pay"]);
+                const rawAllowedOff = String(pickOfficeRowField(row, OFFICE_ALLOWED_OFF_CONTAINS, OFFICE_ALLOWED_OFF_EXACT) || "").replace(/[^0-9.-]/g, "");
+                const parsedAllowedOff = rawAllowedOff ? parseFloat(rawAllowedOff) : NaN;
                 const rawId = String(pickOfficeRowField(row, ["ID"]) || `office-row-${idx + 2}`).trim();
                 return {
                   id: rawId,
@@ -3359,6 +3380,7 @@ app.get("/api/office-staff-data", async (req, res) => {
                   address: String(pickOfficeRowField(row, ["Address"])).trim(),
                   joiningDate: rawJoining ? (parseDateToIso(rawJoining) || rawJoining) : "",
                   salary: parseOfficeSalaryValue(rawSalary),
+                  ...(Number.isFinite(parsedAllowedOff) ? { allowedOffDays: Math.max(0, parsedAllowedOff) } : {}),
                   status: rawStatus.includes("inactive") ? "Inactive" : "Active",
                   remarks: String(pickOfficeRowField(row, ["Remarks", "Remark", "Note", "Notes"])).trim(),
                   createdAt: String(pickOfficeRowField(row, ["Created At", "Created"])).trim() || new Date().toISOString(),
@@ -3563,7 +3585,8 @@ function parseAttendanceRowsMatrix(rows: string[][]) {
     if (entryTypeRaw.includes("profile") || id.startsWith("prof-")) {
       const [rolePart, deptPart] = modeOrRole.split("|").map(s => s.trim());
       const rawAllowed = String(cols[idxAllowedOff] || "").trim();
-      const allowedOff = rawAllowed !== "" ? Math.max(0, Number(rawAllowed) || 0) : 2;
+      const parsedAllowed = parseFloat(rawAllowed.replace(/[^0-9.-]/g, ""));
+      const allowedOff = rawAllowed !== "" && Number.isFinite(parsedAllowed) ? Math.max(0, parsedAllowed) : 2;
       const rawAmount = String(cols[idxAmount] || "").trim();
       attendanceProfiles[empId] = {
         employeeId: empId,

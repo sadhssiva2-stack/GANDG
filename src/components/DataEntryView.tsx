@@ -77,7 +77,8 @@ import {
   fetchLiveAreaRecords,
   fetchLiveSupervisorRecords,
   fetchLiveTypeOfTappingRecords,
-  fetchLiveOfficeStaffRecords
+  fetchLiveOfficeStaffRecords,
+  fetchLiveAttendanceData
 } from '../utils/csvParser';
 import {
   appendSectorToGoogleSheet,
@@ -120,8 +121,17 @@ import {
   deleteOfficeStaffFromGoogleSheet,
   syncOfficeStaffToGoogleSheet
 } from '../utils/officeSheetApi';
+import {
+  attendanceProfileToSheetPayload,
+  readAttendanceFromGoogleSheet,
+  upsertAttendanceRowsToGoogleSheet
+} from '../utils/attendanceSheetApi';
 import { printReportElement } from '../utils/pdfGenerator';
-import { syncWithAppsScript, markAppsScriptSyncedIds } from '../utils/appsScriptSync';
+import {
+  syncWithAppsScript,
+  markAppsScriptSyncedIds,
+  RECOMMENDED_APPS_SCRIPT_CODE
+} from '../utils/appsScriptSync';
 import {
   Plus,
   Pencil,
@@ -420,6 +430,8 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
   const [isOfficeStaffBusy, setIsOfficeStaffBusy] = useState<boolean>(false);
   const [officeStatusMsg, setOfficeStatusMsg] = useState<string | null>(null);
   const [officeErrorMsg, setOfficeErrorMsg] = useState<string | null>(null);
+  const [officeNeedsScriptUpdate, setOfficeNeedsScriptUpdate] = useState<boolean>(false);
+  const [copiedOfficeCode, setCopiedOfficeCode] = useState<boolean>(false);
   const [sheet4StatusMsg, setSheet4StatusMsg] = useState<string | null>(null);
   const [sheet4ErrorMsg, setSheet4ErrorMsg] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<Sheet4ConfirmDialogState | null>(null);
@@ -683,22 +695,71 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
   const refreshOfficeStaffFromGoogleSheet = async () => {
     setIsLoadingOfficeStaff(true);
     setOfficeErrorMsg(null);
+    const hydrateProfilesIfOfficeMissingColumn = async (loadedRows: StaffMemberRecord[]) => {
+      if (loadedRows.length === 0 || loadedRows.some(r => r.allowedOffDays !== undefined)) {
+        return;
+      }
+      try {
+        const remoteAtt = accessToken
+          ? await readAttendanceFromGoogleSheet(accessToken, spreadsheetId)
+          : await fetchLiveAttendanceData(targetSheetUrl);
+        const remoteProfiles = remoteAtt?.attendanceProfiles || {};
+        const entries = Object.entries(remoteProfiles);
+        if (entries.length === 0) return;
+
+        const nextProfiles = { ...(store.attendanceProfiles || {}) };
+        let mutated = false;
+        entries.forEach(([empId, prof]) => {
+          const prev = nextProfiles[empId];
+          if (!prev || (prof.updatedAt || '') > (prev.updatedAt || '')) {
+            nextProfiles[empId] = prof;
+            mutated = true;
+          }
+        });
+        if (mutated) {
+          onUpdateStore(
+            {
+              ...store,
+              attendanceProfiles: nextProfiles
+            },
+            { skipAutoSync: true }
+          );
+        }
+      } catch {
+        // Non-blocking fallback
+      }
+    };
+
     try {
       if (accessToken) {
         const rows = await readOfficeStaffFromGoogleSheet(accessToken, spreadsheetId);
         setGoogleSheetOfficeStaff(rows);
         setHasLoadedOfficeStaff(true);
+        setOfficeNeedsScriptUpdate(false);
+        void hydrateProfilesIfOfficeMissingColumn(rows);
         return;
       }
       const res = await fetchLiveOfficeStaffRecords(targetSheetUrl);
-      setGoogleSheetOfficeStaff(res.data || []);
+      const loaded = res.data || [];
+      setGoogleSheetOfficeStaff(loaded);
       setHasLoadedOfficeStaff(true);
+      if (loaded.length > 0 && loaded.every(r => r.allowedOffDays === undefined)) {
+        setOfficeNeedsScriptUpdate(true);
+        void hydrateProfilesIfOfficeMissingColumn(loaded);
+      } else if (loaded.some(r => r.allowedOffDays !== undefined)) {
+        setOfficeNeedsScriptUpdate(false);
+      }
     } catch (err) {
       console.warn('Could not load Office sheet from Google Sheet:', err);
       try {
         const res = await fetchLiveOfficeStaffRecords(targetSheetUrl);
-        setGoogleSheetOfficeStaff(res.data || []);
+        const loaded = res.data || [];
+        setGoogleSheetOfficeStaff(loaded);
         setHasLoadedOfficeStaff(true);
+        if (!accessToken && loaded.length > 0 && loaded.every(r => r.allowedOffDays === undefined)) {
+          setOfficeNeedsScriptUpdate(true);
+          void hydrateProfilesIfOfficeMissingColumn(loaded);
+        }
       } catch {
         setOfficeErrorMsg('Unable to load Office page from Google Sheet right now.');
       }
@@ -3634,24 +3695,50 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
   const [staffAddress, setStaffAddress] = useState<string>('');
   const [staffJoiningDate, setStaffJoiningDate] = useState<string>(getTodayIso);
   const [staffSalary, setStaffSalary] = useState<string>('');
+  const [staffAllowedOffDays, setStaffAllowedOffDays] = useState<string>('2');
   const [staffStatus, setStaffStatus] = useState<'Active' | 'Inactive'>('Active');
   const [staffRemarks, setStaffRemarks] = useState<string>('');
   const [editingStaffId, setEditingStaffId] = useState<string | null>(null);
   const [staffSearch, setStaffSearch] = useState<string>('');
   const [staffStatusFilter, setStaffStatusFilter] = useState<'ALL' | 'Active' | 'Inactive'>('ALL');
 
-  const { allOfficeStaff, localPendingOfficeStaff } = useMemo(() => {
+  const { allOfficeStaff, localPendingOfficeStaff, officeMissingAllowedOffCount } = useMemo(() => {
+    const profiles =
+      store.attendanceProfiles && typeof store.attendanceProfiles === 'object'
+        ? store.attendanceProfiles
+        : {};
+    const profileByNormName = new Map<string, number>();
+    Object.values(profiles).forEach(p => {
+      if (p?.employeeName && p.allowedOffDays !== undefined && Number.isFinite(Number(p.allowedOffDays))) {
+        profileByNormName.set(p.employeeName.trim().toLowerCase(), Math.max(0, Number(p.allowedOffDays)));
+      }
+    });
+
     const remoteIds = new Set(googleSheetOfficeStaff.map(s => s.id));
-    const remote = googleSheetOfficeStaff.map(s => ({ ...s, source: 'office' as const }));
+    let missingOffOnSheet = 0;
+    const remote = googleSheetOfficeStaff.map(s => {
+      const hasSheetOff = s.allowedOffDays !== undefined && Number.isFinite(Number(s.allowedOffDays));
+      if (!hasSheetOff) missingOffOnSheet += 1;
+      const profMatch =
+        profiles[s.id]?.allowedOffDays !== undefined && Number.isFinite(Number(profiles[s.id].allowedOffDays))
+          ? Math.max(0, Number(profiles[s.id].allowedOffDays))
+          : profileByNormName.get(s.name.trim().toLowerCase());
+      return {
+        ...s,
+        allowedOffDays: hasSheetOff ? Math.max(0, Number(s.allowedOffDays)) : (profMatch ?? 2),
+        source: 'office' as const
+      };
+    });
     const localStored = Array.isArray(store.staffDetails) ? store.staffDetails : [];
     const localOnly = localStored
       .filter(s => !remoteIds.has(s.id))
       .map(s => ({ ...s, source: s.source || ('local' as const) }));
     return {
       allOfficeStaff: [...localOnly, ...remote],
-      localPendingOfficeStaff: localOnly
+      localPendingOfficeStaff: localOnly,
+      officeMissingAllowedOffCount: missingOffOnSheet
     };
-  }, [googleSheetOfficeStaff, store.staffDetails]);
+  }, [googleSheetOfficeStaff, store.staffDetails, store.attendanceProfiles]);
 
   const filteredOfficeStaff = useMemo(() => {
     const q = staffSearch.trim().toLowerCase();
@@ -3706,8 +3793,72 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
     setStaffAddress('');
     setStaffJoiningDate(getTodayIso());
     setStaffSalary('');
+    setStaffAllowedOffDays('2');
     setStaffStatus('Active');
     setStaffRemarks('');
+  };
+
+  const syncStaffAllowedOffToAttendanceSheet = async (rec: StaffMemberRecord) => {
+    const profile = {
+      employeeId: rec.id,
+      employeeName: rec.name,
+      monthlySalary: Number(rec.salary) || 0,
+      allowedOffDays: rec.allowedOffDays !== undefined ? Math.max(0, Number(rec.allowedOffDays)) : 2,
+      role: rec.role || '',
+      department: rec.department || '',
+      status: rec.status || 'Active',
+      updatedAt: rec.updatedAt || rec.createdAt || new Date().toISOString()
+    };
+    const payload = attendanceProfileToSheetPayload(profile, 'Staff Details');
+    try {
+      if (accessToken) {
+        await upsertAttendanceRowsToGoogleSheet(accessToken, [payload], spreadsheetId);
+      } else {
+        await syncWithAppsScript({
+          action: 'update',
+          sheet: 'attendance',
+          record: payload
+        });
+      }
+    } catch {
+      // Best-effort secondary sync to Attendance profile row
+    }
+    return profile;
+  };
+
+  const buildStoreWithStaffProfile = (
+    baseStore: DataEntryStore,
+    rec: StaffMemberRecord,
+    nextStaffDetails?: StaffMemberRecord[]
+  ): DataEntryStore => {
+    const currentProfiles =
+      baseStore.attendanceProfiles && typeof baseStore.attendanceProfiles === 'object'
+        ? baseStore.attendanceProfiles
+        : {};
+    const existingProf = currentProfiles[rec.id];
+    const allowedOff =
+      rec.allowedOffDays !== undefined && Number.isFinite(Number(rec.allowedOffDays))
+        ? Math.max(0, Number(rec.allowedOffDays))
+        : 2;
+
+    return {
+      ...baseStore,
+      ...(nextStaffDetails !== undefined ? { staffDetails: nextStaffDetails } : {}),
+      attendanceProfiles: {
+        ...currentProfiles,
+        [rec.id]: {
+          ...existingProf,
+          employeeId: rec.id,
+          employeeName: rec.name,
+          monthlySalary: rec.source === 'office' ? existingProf?.monthlySalary : rec.salary,
+          allowedOffDays: allowedOff,
+          role: rec.role || existingProf?.role || '',
+          department: rec.department || existingProf?.department || '',
+          status: rec.status || existingProf?.status || 'Active',
+          updatedAt: rec.updatedAt || rec.createdAt || new Date().toISOString()
+        }
+      }
+    };
   };
 
   const executeUpdateOfficeStaff = async (updatedRecord: StaffMemberRecord) => {
@@ -3715,8 +3866,10 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
     setOfficeErrorMsg(null);
     setOfficeStatusMsg(null);
     try {
+      let hasOfficeAllowedOff = Boolean(accessToken);
       if (accessToken) {
         await updateOfficeStaffInGoogleSheet(accessToken, updatedRecord, spreadsheetId);
+        setOfficeNeedsScriptUpdate(false);
       } else {
         const scriptRes = await syncWithAppsScript({
           action: 'update',
@@ -3731,6 +3884,8 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
           );
           return;
         }
+        hasOfficeAllowedOff = Boolean(scriptRes.data?.hasOfficeAllowedOff);
+        setOfficeNeedsScriptUpdate(!hasOfficeAllowedOff);
       }
 
       const existsRemote = googleSheetOfficeStaff.some(s => s.id === updatedRecord.id);
@@ -3740,17 +3895,17 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
       setGoogleSheetOfficeStaff(nextRemote);
 
       const currentLocal = Array.isArray(store.staffDetails) ? store.staffDetails : [];
-      if (currentLocal.some(s => s.id === updatedRecord.id)) {
-        onUpdateStore(
-          {
-            ...store,
-            staffDetails: currentLocal.filter(s => s.id !== updatedRecord.id)
-          },
-          { skipAutoSync: true }
-        );
-      }
+      const nextLocal = currentLocal.some(s => s.id === updatedRecord.id)
+        ? currentLocal.filter(s => s.id !== updatedRecord.id)
+        : undefined;
+      onUpdateStore(buildStoreWithStaffProfile(store, updatedRecord, nextLocal), { skipAutoSync: true });
+      await syncStaffAllowedOffToAttendanceSheet(updatedRecord);
 
-      setOfficeStatusMsg(`Updated ${updatedRecord.name} in the Office page.`);
+      setOfficeStatusMsg(
+        hasOfficeAllowedOff
+          ? `Updated ${updatedRecord.name} (${updatedRecord.allowedOffDays ?? 2} allowed off/month) in the Office page.`
+          : `Updated ${updatedRecord.name} (${updatedRecord.allowedOffDays ?? 2} allowed off/month). Update Code.gs or Sign in with Google to add the Allowed Off Days column to the Office page.`
+      );
       clearStaffForm();
     } catch (err) {
       handleOfficeAuthError(err);
@@ -3819,9 +3974,29 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
           localPendingOfficeStaff,
           spreadsheetId
         );
-        void markAppsScriptSyncedIds(allRecords.map(r => r.id));
-        setGoogleSheetOfficeStaff(allRecords);
+        // Also populate Allowed Off Days on any existing Office rows that don't have column N filled yet
+        let updatedExistingCount = 0;
+        const resolvedById = new Map(allOfficeStaff.map(e => [e.id, e]));
+        for (const row of allRecords) {
+          if (row.allowedOffDays === undefined) {
+            const resolved = resolvedById.get(row.id);
+            const targetAllowedOff = resolved?.allowedOffDays !== undefined ? resolved.allowedOffDays : 2;
+            await updateOfficeStaffInGoogleSheet(
+              accessToken,
+              { ...row, allowedOffDays: targetAllowedOff, updatedAt: row.updatedAt || new Date().toISOString() },
+              spreadsheetId
+            );
+            updatedExistingCount += 1;
+          }
+        }
+        const finalRecords =
+          updatedExistingCount > 0
+            ? await readOfficeStaffFromGoogleSheet(accessToken, spreadsheetId)
+            : allRecords;
+        void markAppsScriptSyncedIds(finalRecords.map(r => r.id));
+        setGoogleSheetOfficeStaff(finalRecords);
         setHasLoadedOfficeStaff(true);
+        setOfficeNeedsScriptUpdate(false);
         onUpdateStore(
           {
             ...store,
@@ -3829,7 +4004,14 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
           },
           { skipAutoSync: true }
         );
-        setOfficeStatusMsg(`Synced ${pushedCount} staff ${pushedCount === 1 ? 'record' : 'records'} to the Office page.`);
+        const totalMsgParts = [];
+        if (pushedCount > 0) totalMsgParts.push(`pushed ${pushedCount} new`);
+        if (updatedExistingCount > 0) totalMsgParts.push(`updated Allowed Off Days for ${updatedExistingCount} existing`);
+        setOfficeStatusMsg(
+          totalMsgParts.length > 0
+            ? `Synced Office page (${totalMsgParts.join(' & ')} employee record(s)).`
+            : 'All staff records and Allowed Off Days are synced with the Office page.'
+        );
       } else {
         const scriptRes = await syncWithAppsScript({ action: 'syncStore' });
         if (scriptRes.success) {
@@ -3857,6 +4039,11 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
     setOfficeErrorMsg(null);
     setOfficeStatusMsg(null);
     const parsedSalary = parseFloat(staffSalary) || 0;
+    const rawOffNum = parseFloat(staffAllowedOffDays);
+    const parsedAllowedOff =
+      staffAllowedOffDays.trim() === '' || !Number.isFinite(rawOffNum)
+        ? 2
+        : Math.max(0, Math.min(31, rawOffNum));
 
     if (editingStaffId) {
       const existing = allOfficeStaff.find(s => s.id === editingStaffId);
@@ -3870,6 +4057,7 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
         address: staffAddress.trim(),
         joiningDate: staffJoiningDate,
         salary: parsedSalary,
+        allowedOffDays: parsedAllowedOff,
         status: staffStatus,
         remarks: staffRemarks.trim(),
         createdAt: existing?.createdAt || new Date().toISOString(),
@@ -3898,6 +4086,7 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
       address: staffAddress.trim(),
       joiningDate: staffJoiningDate,
       salary: parsedSalary,
+      allowedOffDays: parsedAllowedOff,
       status: staffStatus,
       remarks: staffRemarks.trim(),
       createdAt: new Date().toISOString(),
@@ -3912,7 +4101,12 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
         const refreshed = await readOfficeStaffFromGoogleSheet(accessToken, spreadsheetId);
         setGoogleSheetOfficeStaff(refreshed.length > 0 ? refreshed : [newEmployee, ...googleSheetOfficeStaff]);
         setHasLoadedOfficeStaff(true);
-        setOfficeStatusMsg(`Employee ${newEmployee.name} saved to Office page in Google Sheet.`);
+        setOfficeNeedsScriptUpdate(false);
+        onUpdateStore(buildStoreWithStaffProfile(store, newEmployee), { skipAutoSync: true });
+        await syncStaffAllowedOffToAttendanceSheet(newEmployee);
+        setOfficeStatusMsg(
+          `Employee ${newEmployee.name} (${newEmployee.allowedOffDays ?? 2} allowed off/month) saved to Office page in Google Sheet.`
+        );
         clearStaffForm();
       } catch (err) {
         handleOfficeAuthError(err);
@@ -3931,19 +4125,27 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
       });
 
       if (scriptRes.success) {
+        const hasOfficeAllowedOff = Boolean(scriptRes.data?.hasOfficeAllowedOff);
+        setOfficeNeedsScriptUpdate(!hasOfficeAllowedOff);
         setGoogleSheetOfficeStaff(prev => [{ ...newEmployee, source: 'office' }, ...prev]);
         setHasLoadedOfficeStaff(true);
-        setOfficeStatusMsg(`Employee ${newEmployee.name} saved to Office page in Google Sheet.`);
+        onUpdateStore(buildStoreWithStaffProfile(store, { ...newEmployee, source: 'office' }), {
+          skipAutoSync: true
+        });
+        await syncStaffAllowedOffToAttendanceSheet({ ...newEmployee, source: 'office' });
+        setOfficeStatusMsg(
+          hasOfficeAllowedOff
+            ? `Employee ${newEmployee.name} (${newEmployee.allowedOffDays ?? 2} allowed off/month) saved to Office page in Google Sheet.`
+            : `Employee ${newEmployee.name} (${newEmployee.allowedOffDays ?? 2} allowed off/month) saved. Sign in with Google or update Code.gs to add the Allowed Off Days column to the Office sheet.`
+        );
         clearStaffForm();
       } else {
         const currentLocal = Array.isArray(store.staffDetails) ? store.staffDetails : [];
         onUpdateStore(
-          {
-            ...store,
-            staffDetails: [newEmployee, ...currentLocal]
-          },
+          buildStoreWithStaffProfile(store, newEmployee, [newEmployee, ...currentLocal]),
           { skipAutoSync: true }
         );
+        await syncStaffAllowedOffToAttendanceSheet(newEmployee);
         clearStaffForm();
         setOfficeStatusMsg(
           scriptRes.accessDenied
@@ -3966,6 +4168,11 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
     setStaffAddress(emp.address || '');
     setStaffJoiningDate(emp.joiningDate || getTodayIso());
     setStaffSalary(emp.salary ? String(emp.salary) : '');
+    setStaffAllowedOffDays(
+      emp.allowedOffDays !== undefined && Number.isFinite(Number(emp.allowedOffDays))
+        ? String(Math.max(0, Number(emp.allowedOffDays)))
+        : '2'
+    );
     setStaffStatus(emp.status === 'Inactive' ? 'Inactive' : 'Active');
     setStaffRemarks(emp.remarks || '');
   };
@@ -3985,7 +4192,7 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
   const handleExportOfficeStaffCsv = () => {
     const headers = [
       'ID', 'Employee Name', 'Role / Designation', 'Department', 'Phone Number',
-      'Email', 'Address', 'Joining Date', 'Salary', 'Status', 'Remarks'
+      'Email', 'Address', 'Joining Date', 'Salary', 'Allowed Off Days', 'Status', 'Remarks'
     ];
     const escapeCell = (v: string | number) => {
       const s = String(v ?? '');
@@ -4001,6 +4208,7 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
       emp.address,
       emp.joiningDate,
       emp.salary,
+      emp.allowedOffDays ?? 2,
       emp.status,
       emp.remarks
     ]);
@@ -6978,14 +7186,17 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
                 <RefreshCw className={`w-3.5 h-3.5 ${isLoadingOfficeStaff ? 'animate-spin' : ''}`} />
                 <span>{isLoadingOfficeStaff ? 'Loading...' : 'Refresh Office Sheet'}</span>
               </button>
-              {localPendingOfficeStaff.length > 0 && (
+              {(localPendingOfficeStaff.length > 0 || (Boolean(accessToken) && officeMissingAllowedOffCount > 0)) && (
                 <button
                   type="button"
                   onClick={() =>
                     setConfirmDialog({
                       action: 'sync_office_staff',
-                      title: 'Sync Staff to Office Sheet',
-                      description: `Push ${localPendingOfficeStaff.length} locally saved employee record(s) to the "Office" page in Google Sheets?`,
+                      title: 'Sync Staff & Allowed Off Days to Office Sheet',
+                      description:
+                        localPendingOfficeStaff.length > 0
+                          ? `Push ${localPendingOfficeStaff.length} locally saved employee record(s) and Allowed Off Days to the "Office" page in Google Sheets?`
+                          : `Add and fill the "Allowed Off Days" column for ${officeMissingAllowedOffCount} existing employee(s) on the "Office" page in Google Sheets?`,
                       confirmLabel: 'Sync to Office Sheet',
                       tone: 'primary'
                     })
@@ -6993,7 +7204,9 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
                   disabled={isOfficeStaffBusy}
                   className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap"
                 >
-                  Sync to Office Sheet ({localPendingOfficeStaff.length})
+                  {localPendingOfficeStaff.length > 0
+                    ? `Sync to Office Sheet (${localPendingOfficeStaff.length})`
+                    : `Sync Allowed Off (${officeMissingAllowedOffCount})`}
                 </button>
               )}
               {!accessToken && (
@@ -7007,6 +7220,43 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
               )}
             </div>
           </div>
+
+          {!accessToken && officeNeedsScriptUpdate && (
+            <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950">
+              <div className="space-y-0.5">
+                <p className="font-semibold">
+                  Update required to save &quot;Allowed Off Days&quot; column into the Office tab
+                </p>
+                <p className="text-amber-800">
+                  Your deployed Apps Script webhook does not yet write the &quot;Allowed Off Days&quot; column to the Office page (values are still saved to Attendance &amp; Payroll). Sign in with Google or copy &amp; redeploy the updated Code.gs.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard
+                      ?.writeText(RECOMMENDED_APPS_SCRIPT_CODE)
+                      .then(() => {
+                        setCopiedOfficeCode(true);
+                        window.setTimeout(() => setCopiedOfficeCode(false), 2500);
+                      })
+                      .catch(() => {});
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-950 font-semibold whitespace-nowrap"
+                >
+                  {copiedOfficeCode ? 'Copied Code.gs!' : 'Copy Updated Code.gs'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void googleSignIn().catch(err => handleOfficeAuthError(err))}
+                  className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold whitespace-nowrap"
+                >
+                  Sign in with Google
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* KPI Summary Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -7139,6 +7389,22 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
                   />
                 </div>
                 <div className="space-y-1">
+                  <label className="block font-semibold text-slate-700">Allowed Off Days / Month</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    max="31"
+                    placeholder="e.g. 2"
+                    value={staffAllowedOffDays}
+                    onChange={e => setStaffAllowedOffDays(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 tabular-nums focus:outline-none focus:border-blue-600"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+                <div className="lg:col-span-4 space-y-1">
                   <label className="block font-semibold text-slate-700">Address</label>
                   <input
                     type="text"
@@ -7148,10 +7414,7 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600"
                   />
                 </div>
-              </div>
-
-              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-                <div className="flex-1 space-y-1">
+                <div className="lg:col-span-5 space-y-1">
                   <label className="block font-semibold text-slate-700">Remarks / Notes</label>
                   <input
                     type="text"
@@ -7161,7 +7424,7 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600"
                   />
                 </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="lg:col-span-3 flex flex-wrap items-center justify-end gap-2">
                   <button
                     type="button"
                     onClick={clearStaffForm}
@@ -7249,6 +7512,7 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
                       <th className="py-2.5 px-4">Email</th>
                       <th className="py-2.5 px-4">Joining Date</th>
                       <th className="py-2.5 px-4 text-right">Salary</th>
+                      <th className="py-2.5 px-4 text-right whitespace-nowrap">Allowed Off</th>
                       <th className="py-2.5 px-4">Status</th>
                       <th className="py-2.5 px-4">Source</th>
                       <th className="py-2.5 px-4 text-right">Actions</th>
@@ -7274,6 +7538,9 @@ export const DataEntryView: React.FC<DataEntryViewProps> = ({
                         </td>
                         <td className="py-2.5 px-4 text-right font-semibold tabular-nums">
                           {emp.salary > 0 ? formatCurrency(emp.salary) : '-'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-medium text-slate-700 tabular-nums whitespace-nowrap">
+                          {emp.allowedOffDays !== undefined ? emp.allowedOffDays : 2} days/mo
                         </td>
                         <td className={`py-2.5 px-4 font-semibold whitespace-nowrap ${emp.status === 'Active' ? 'text-emerald-700' : 'text-slate-500'}`}>
                           {emp.status}

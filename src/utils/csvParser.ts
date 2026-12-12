@@ -8,6 +8,7 @@ import {
 } from './authSession';
 import defaultPurchaseData from '../data/defaultPurchaseData.json';
 import defaultJobWorkData from '../data/defaultJobWorkData.json';
+import { getEffectiveAppsScriptUrl } from './appsScriptSync';
 
 async function authFetch(input: string, init?: RequestInit): Promise<Response> {
   if (isBackendUnavailable()) {
@@ -1844,6 +1845,52 @@ export async function fetchLiveScrapPurchaseRecords(
   return { data: [], source: 'empty_scrap_purchase' };
 }
 
+const OFFICE_ALLOWED_OFF_EXACT = [
+  'allowed off days', 'allowed off', 'allowed off days / month', 'allowed off / month',
+  'paid off days', 'paid off', 'off days / month', 'off days/month',
+  'off / month', 'off/month', 'off days', 'off day', 'monthly off',
+  'no. of off', 'no of off', 'no. of off days', 'no of off days',
+  'off limit', 'allowed leave', 'allowed leaves', 'paid leave', 'paid leaves',
+  'leave allowed', 'off'
+];
+
+const OFFICE_ALLOWED_OFF_CONTAINS = [
+  'allowed off', 'paid off', 'off days', 'off day', 'off / month', 'off/month',
+  'monthly off', 'no. of off', 'no of off', 'off limit', 'allowed leave', 'paid leave', 'leave allowed'
+];
+
+function parseAllowedOffNumeric(rawVal: unknown): number | undefined {
+  if (rawVal === undefined || rawVal === null) return undefined;
+  const cleaned = String(rawVal).trim().replace(/[^0-9.-]/g, '');
+  if (!cleaned) return undefined;
+  const parsed = parseFloat(cleaned);
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : undefined;
+}
+
+function pickOfficeJsonField(
+  row: Record<string, any>,
+  possibleKeys: string[],
+  exactOnlyKeys: string[] = []
+): any {
+  const keys = Object.keys(row || {});
+  const normalizeKey = (k: string) => k.trim().toLowerCase().replace(/\s+/g, ' ');
+  for (const pKey of [...possibleKeys, ...exactOnlyKeys]) {
+    const pLower = pKey.toLowerCase();
+    const exactKey = keys.find(k => normalizeKey(k) === pLower);
+    if (exactKey !== undefined && row[exactKey] !== undefined && row[exactKey] !== null && String(row[exactKey]).trim() !== '') {
+      return row[exactKey];
+    }
+  }
+  for (const pKey of possibleKeys) {
+    const pLower = pKey.toLowerCase();
+    const incKey = keys.find(k => normalizeKey(k).includes(pLower));
+    if (incKey !== undefined && row[incKey] !== undefined && row[incKey] !== null && String(row[incKey]).trim() !== '') {
+      return row[incKey];
+    }
+  }
+  return '';
+}
+
 export function parseCsvToOfficeStaffRecords(csvText: string): StaffMemberRecord[] {
   const cleanedText = cleanCsvText(csvText);
   if (!cleanedText) return [];
@@ -1876,18 +1923,8 @@ export function parseCsvToOfficeStaffRecords(csvText: string): StaffMemberRecord
   }
 
   const rawRows = parseResult.data as Record<string, any>[];
-  const getVal = (row: Record<string, any>, possibleKeys: string[]) => {
-    const keys = Object.keys(row);
-    for (const pKey of possibleKeys) {
-      const exactKey = keys.find(k => k.trim().toLowerCase() === pKey.toLowerCase());
-      if (exactKey && row[exactKey] !== undefined && row[exactKey] !== null) return row[exactKey];
-    }
-    for (const pKey of possibleKeys) {
-      const incKey = keys.find(k => k.trim().toLowerCase().includes(pKey.toLowerCase()));
-      if (incKey && row[incKey] !== undefined && row[incKey] !== null) return row[incKey];
-    }
-    return '';
-  };
+  const getVal = (row: Record<string, any>, possibleKeys: string[], exactOnlyKeys: string[] = []) =>
+    pickOfficeJsonField(row, possibleKeys, exactOnlyKeys);
 
   const cleanNum = (val: any) => {
     if (val === undefined || val === null || val === '') return 0;
@@ -1905,6 +1942,10 @@ export function parseCsvToOfficeStaffRecords(csvText: string): StaffMemberRecord
     const rawStatus = String(getVal(row, ['Status']) || '').trim().toLowerCase();
     const status: 'Active' | 'Inactive' = rawStatus.includes('inactive') ? 'Inactive' : 'Active';
 
+    const allowedOffDays = parseAllowedOffNumeric(
+      getVal(row, OFFICE_ALLOWED_OFF_CONTAINS, OFFICE_ALLOWED_OFF_EXACT)
+    );
+
     records.push({
       id: String(getVal(row, ['ID']) || `office-row-${idx + 2}`).trim(),
       name,
@@ -1915,10 +1956,56 @@ export function parseCsvToOfficeStaffRecords(csvText: string): StaffMemberRecord
       address: String(getVal(row, ['Address']) || '').trim(),
       joiningDate,
       salary: cleanNum(getVal(row, ['Salary', 'Total Salary', 'Monthly Salary', 'Basic Salary', 'Gross Salary', 'Wage', 'Pay'])),
+      ...(allowedOffDays !== undefined ? { allowedOffDays } : {}),
       status,
       remarks: String(getVal(row, ['Remarks', 'Remark', 'Note', 'Notes']) || '').trim(),
       createdAt: String(getVal(row, ['Created At', 'Created']) || '').trim() || new Date().toISOString(),
       updatedAt: String(getVal(row, ['Updated At', 'Updated']) || '').trim() || undefined,
+      source: 'office'
+    });
+  });
+
+  return records.reverse();
+}
+
+export function parseAppsScriptOfficeStaffRows(rows: Array<Record<string, any>>): StaffMemberRecord[] {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const isSheet4Fallback =
+    Object.prototype.hasOwnProperty.call(rows[0], 'Worker Name') &&
+    !Object.prototype.hasOwnProperty.call(rows[0], 'Employee Name');
+  if (isSheet4Fallback) return [];
+
+  const records: StaffMemberRecord[] = [];
+  rows.forEach((row, idx) => {
+    const name = String(pickOfficeJsonField(row, ['Employee Name', 'Staff Name', 'Name']) || '').trim();
+    if (!name) return;
+    const rawJoining = String(pickOfficeJsonField(row, ['Joining Date', 'Join Date', 'DOJ']) || '').trim();
+    const rawStatus = String(pickOfficeJsonField(row, ['Status']) || '').trim().toLowerCase();
+    const rawSalary = pickOfficeJsonField(row, ['Salary', 'Total Salary', 'Monthly Salary', 'Basic Salary', 'Gross Salary', 'Wage', 'Pay']);
+    const parsedSalary =
+      typeof rawSalary === 'number'
+        ? (Number.isFinite(rawSalary) ? rawSalary : 0)
+        : (parseFloat(String(rawSalary ?? '').replace(/[^0-9.-]/g, '')) || 0);
+    const allowedOffDays = parseAllowedOffNumeric(
+      pickOfficeJsonField(row, OFFICE_ALLOWED_OFF_CONTAINS, OFFICE_ALLOWED_OFF_EXACT)
+    );
+    const rawId = String(pickOfficeJsonField(row, ['ID']) || `office-row-${idx + 2}`).trim();
+
+    records.push({
+      id: rawId,
+      name,
+      role: String(pickOfficeJsonField(row, ['Role / Designation', 'Designation', 'Role', 'Position']) || '').trim(),
+      department: String(pickOfficeJsonField(row, ['Department', 'Dept']) || '').trim(),
+      phone: String(pickOfficeJsonField(row, ['Phone Number', 'Phone', 'Mobile', 'Contact']) || '').trim(),
+      email: String(pickOfficeJsonField(row, ['Email', 'E-mail']) || '').trim(),
+      address: String(pickOfficeJsonField(row, ['Address']) || '').trim(),
+      joiningDate: rawJoining ? (parseDateToIso(rawJoining) || rawJoining) : '',
+      salary: parsedSalary,
+      ...(allowedOffDays !== undefined ? { allowedOffDays } : {}),
+      status: rawStatus.includes('inactive') ? 'Inactive' : 'Active',
+      remarks: String(pickOfficeJsonField(row, ['Remarks', 'Remark', 'Note', 'Notes']) || '').trim(),
+      createdAt: String(pickOfficeJsonField(row, ['Created At', 'Created']) || '').trim() || new Date().toISOString(),
+      updatedAt: String(pickOfficeJsonField(row, ['Updated At', 'Updated']) || '').trim() || undefined,
       source: 'office'
     });
   });
@@ -1941,21 +2028,52 @@ export async function fetchLiveOfficeStaffRecords(
     console.warn('Backend /api/office-staff-data failed:', err);
   }
 
-  if (targetUrl.includes('docs.google.com/spreadsheets')) {
-    const sheetIdMatch = targetUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
-    const sheetId = sheetIdMatch?.[1] || MASTER_SPREADSHEET_ID;
-    const gvizUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent('Office')}`;
+  const sheetIdMatch = targetUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
+  const sheetId = sheetIdMatch?.[1] || MASTER_SPREADSHEET_ID;
+
+  if (!sheetIdMatch || sheetId === MASTER_SPREADSHEET_ID) {
     try {
-      const response = await fetch(gvizUrl, { mode: 'cors', cache: 'no-store' });
-      if (response.ok) {
-        const csvText = await response.text();
-        return {
-          data: parseCsvToOfficeStaffRecords(csvText),
-          source: 'live_google_sheet_office_gviz'
-        };
+      const scriptUrl = getEffectiveAppsScriptUrl();
+      if (scriptUrl) {
+        const sep = scriptUrl.includes('?') ? '&' : '?';
+        const scriptRes = await fetch(`${scriptUrl}${sep}sheet=office`, {
+          redirect: 'follow',
+          cache: 'no-store'
+        });
+        if (scriptRes.ok) {
+          const text = await scriptRes.text();
+          const json = JSON.parse(text);
+          if (json?.success !== false && Array.isArray(json?.rows) && json.rows.length > 0) {
+            const parsed = parseAppsScriptOfficeStaffRows(json.rows);
+            if (parsed.length > 0) {
+              return { data: parsed, source: 'live_apps_script_office_direct' };
+            }
+          }
+        }
       }
     } catch (err) {
-      console.warn('GViz Office fetch failed:', err);
+      console.warn('Direct Apps Script Office fetch failed:', err);
+    }
+  }
+
+  if (targetUrl.includes('docs.google.com/spreadsheets')) {
+    for (const tabTitle of ['Office', 'Office Staff']) {
+      const gvizUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(tabTitle)}`;
+      try {
+        const response = await fetch(gvizUrl, { mode: 'cors', cache: 'no-store' });
+        if (response.ok) {
+          const csvText = await response.text();
+          const parsed = parseCsvToOfficeStaffRecords(csvText);
+          if (parsed.length > 0) {
+            return {
+              data: parsed,
+              source: 'live_google_sheet_office_gviz'
+            };
+          }
+        }
+      } catch (err) {
+        console.warn('GViz Office fetch failed:', err);
+      }
     }
   }
 
@@ -2537,19 +2655,27 @@ function calcAttWorkedMinutes(inTime: string, outTime: string): number {
 }
 
 export function parseCsvToAttendanceData(csvContent: string): Omit<LiveAttendanceDataResult, 'source'> {
-  const attendanceRecords: AttendanceRecord[] = [];
-  const attendanceAdvances: AdvanceRecord[] = [];
-  const attendanceIncentives: AttendanceIncentiveRecord[] = [];
-  const attendanceProfiles: Record<string, AttendanceEmployeeProfile> = {};
-
   const withoutBom = (csvContent || '').replace(/^\uFEFF/, '');
   if (!withoutBom.trim()) {
-    return { attendanceRecords, attendanceAdvances, attendanceIncentives, attendanceProfiles };
+    return { attendanceRecords: [], attendanceAdvances: [], attendanceIncentives: [], attendanceProfiles: {} };
   }
 
   const parsed = Papa.parse<string[]>(withoutBom, { skipEmptyLines: true });
   const rows = parsed.data || [];
   if (rows.length < 2) {
+    return { attendanceRecords: [], attendanceAdvances: [], attendanceIncentives: [], attendanceProfiles: {} };
+  }
+
+  return parseAttendanceMatrixRows(rows);
+}
+
+function parseAttendanceMatrixRows(rows: string[][]): Omit<LiveAttendanceDataResult, 'source'> {
+  const attendanceRecords: AttendanceRecord[] = [];
+  const attendanceAdvances: AdvanceRecord[] = [];
+  const attendanceIncentives: AttendanceIncentiveRecord[] = [];
+  const attendanceProfiles: Record<string, AttendanceEmployeeProfile> = {};
+
+  if (!rows || rows.length < 2) {
     return { attendanceRecords, attendanceAdvances, attendanceIncentives, attendanceProfiles };
   }
 
@@ -2675,7 +2801,8 @@ export function parseCsvToAttendanceData(csvContent: string): Omit<LiveAttendanc
     if (entryTypeRaw.includes('profile') || id.startsWith('prof-')) {
       const [rolePart, deptPart] = modeOrRole.split('|').map(s => s.trim());
       const rawAllowed = String(cols[idxAllowedOff] || '').trim();
-      const allowedOff = rawAllowed !== '' ? Math.max(0, Number(rawAllowed) || 0) : 2;
+      const parsedAllowed = parseFloat(rawAllowed.replace(/[^0-9.-]/g, ''));
+      const allowedOff = rawAllowed !== '' && Number.isFinite(parsedAllowed) ? Math.max(0, parsedAllowed) : 2;
       const rawAmount = String(cols[idxAmount] || '').trim();
       attendanceProfiles[empId] = {
         employeeId: empId,
@@ -2743,9 +2870,57 @@ export async function fetchLiveAttendanceData(
     console.warn('Backend /api/attendance-data failed:', err);
   }
 
+  const sheetIdMatch = targetUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
+  const sheetId = sheetIdMatch?.[1] || MASTER_SPREADSHEET_ID;
+
+  if (!sheetIdMatch || sheetId === MASTER_SPREADSHEET_ID) {
+    try {
+      const scriptUrl = getEffectiveAppsScriptUrl();
+      if (scriptUrl) {
+        const sep = scriptUrl.includes('?') ? '&' : '?';
+        const scriptRes = await fetch(`${scriptUrl}${sep}sheet=attendance`, {
+          redirect: 'follow',
+          cache: 'no-store'
+        });
+        if (scriptRes.ok) {
+          const text = await scriptRes.text();
+          const json = JSON.parse(text);
+          if (json?.success !== false && Array.isArray(json?.rows)) {
+            const rows = json.rows as Array<Record<string, any>>;
+            const isSheet4Fallback =
+              rows.length > 0 &&
+              Object.prototype.hasOwnProperty.call(rows[0], 'Worker Name') &&
+              !Object.prototype.hasOwnProperty.call(rows[0], 'Entry Type') &&
+              !Object.prototype.hasOwnProperty.call(rows[0], 'Employee Name');
+            if (!isSheet4Fallback) {
+              if (rows.length === 0) {
+                return {
+                  attendanceRecords: [],
+                  attendanceAdvances: [],
+                  attendanceIncentives: [],
+                  attendanceProfiles: {},
+                  source: 'live_apps_script_attendance_direct'
+                };
+              }
+              const headers = Object.keys(rows[0]);
+              const matrix: string[][] = [
+                headers,
+                ...rows.map(r => headers.map(h => String(r[h] ?? '')))
+              ];
+              return {
+                ...parseAttendanceMatrixRows(matrix),
+                source: 'live_apps_script_attendance_direct'
+              };
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Direct Apps Script Attendance fetch failed:', err);
+    }
+  }
+
   if (targetUrl.includes('docs.google.com/spreadsheets')) {
-    const sheetIdMatch = targetUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
-    const sheetId = sheetIdMatch?.[1] || MASTER_SPREADSHEET_ID;
     for (const tabTitle of ['Attendance', 'Attendance & Payroll']) {
       const gvizUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(tabTitle)}`;
       try {

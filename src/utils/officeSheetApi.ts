@@ -1,5 +1,5 @@
 import { StaffMemberRecord } from '../types';
-import { MASTER_SPREADSHEET_ID } from './csvParser';
+import { MASTER_SPREADSHEET_ID, parseDateToIso } from './csvParser';
 
 export const OFFICE_SHEET_TITLE = 'Office';
 export const OFFICE_HEADERS = [
@@ -15,8 +15,59 @@ export const OFFICE_HEADERS = [
   'Status',
   'Remarks',
   'Created At',
-  'Updated At'
+  'Updated At',
+  'Allowed Off Days'
 ];
+
+export const OFFICE_ALLOWED_OFF_EXACT_HEADERS = [
+  'allowed off days',
+  'allowed off',
+  'allowed off days / month',
+  'allowed off / month',
+  'paid off days',
+  'paid off',
+  'off days / month',
+  'off days/month',
+  'off / month',
+  'off/month',
+  'off days',
+  'off day',
+  'monthly off',
+  'no. of off',
+  'no of off',
+  'no. of off days',
+  'no of off days',
+  'off limit',
+  'allowed leave',
+  'allowed leaves',
+  'paid leave',
+  'paid leaves',
+  'leave allowed',
+  'off'
+];
+
+export const OFFICE_ALLOWED_OFF_CONTAINS_HEADERS = [
+  'allowed off',
+  'paid off',
+  'off days',
+  'off day',
+  'off / month',
+  'off/month',
+  'monthly off',
+  'no. of off',
+  'no of off',
+  'off limit',
+  'allowed leave',
+  'paid leave',
+  'leave allowed'
+];
+
+export function isOfficeAllowedOffHeader(header: string): boolean {
+  const k = String(header || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!k) return false;
+  if (OFFICE_ALLOWED_OFF_EXACT_HEADERS.includes(k)) return true;
+  return OFFICE_ALLOWED_OFF_CONTAINS_HEADERS.some(c => k.includes(c));
+}
 
 interface SheetMetaResponse {
   sheets?: Array<{
@@ -32,22 +83,68 @@ function escapeSheetTitle(title: string): string {
   return `'${title.replace(/'/g, "''")}'`;
 }
 
-function recordToRow(rec: StaffMemberRecord): (string | number)[] {
-  return [
-    rec.id,
-    rec.name,
-    rec.role || '',
-    rec.department || '',
-    rec.phone || '',
-    rec.email || '',
-    rec.address || '',
-    rec.joiningDate || '',
-    Number(rec.salary) || 0,
-    rec.status === 'Inactive' ? 'Inactive' : 'Active',
-    rec.remarks || '',
-    rec.createdAt || new Date().toISOString(),
-    rec.updatedAt || ''
-  ];
+function colIndexToLetter(zeroBasedIndex: number): string {
+  let n = zeroBasedIndex + 1;
+  let result = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    result = String.fromCharCode(65 + rem) + result;
+    n = Math.floor((n - 1) / 26);
+  }
+  return result;
+}
+
+function normalizeAllowedOffValue(val: unknown): number | undefined {
+  if (val === undefined || val === null) return undefined;
+  const cleaned = String(val).trim();
+  if (!cleaned) return undefined;
+  const parsed = parseFloat(cleaned.replace(/[^0-9.-]/g, ''));
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : undefined;
+}
+
+function recordToRow(rec: StaffMemberRecord, headers?: string[]): (string | number)[] {
+  const allowedOffVal =
+    rec.allowedOffDays !== undefined && Number.isFinite(Number(rec.allowedOffDays))
+      ? Math.max(0, Number(rec.allowedOffDays))
+      : 2;
+
+  if (!headers || headers.length === 0) {
+    return [
+      rec.id,
+      rec.name,
+      rec.role || '',
+      rec.department || '',
+      rec.phone || '',
+      rec.email || '',
+      rec.address || '',
+      rec.joiningDate || '',
+      Number(rec.salary) || 0,
+      rec.status === 'Inactive' ? 'Inactive' : 'Active',
+      rec.remarks || '',
+      rec.createdAt || new Date().toISOString(),
+      rec.updatedAt || '',
+      allowedOffVal
+    ];
+  }
+
+  return headers.map(h => {
+    const k = String(h || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (k === 'id') return rec.id;
+    if (k === 'employee name' || k === 'staff name' || k === 'name') return rec.name;
+    if (k.includes('role') || k.includes('designation') || k === 'position') return rec.role || '';
+    if (k.includes('department') || k === 'dept') return rec.department || '';
+    if (k.includes('phone') || k.includes('mobile') || k.includes('contact')) return rec.phone || '';
+    if (k.includes('email') || k.includes('e-mail')) return rec.email || '';
+    if (k === 'address') return rec.address || '';
+    if (k.includes('joining') || k.includes('join date') || k === 'doj') return rec.joiningDate || '';
+    if (k.includes('salary') || k.includes('wage') || k === 'pay') return Number(rec.salary) || 0;
+    if (isOfficeAllowedOffHeader(k)) return allowedOffVal;
+    if (k === 'status') return rec.status === 'Inactive' ? 'Inactive' : 'Active';
+    if (k.includes('remark') || k.includes('note')) return rec.remarks || '';
+    if (k.includes('created')) return rec.createdAt || new Date().toISOString();
+    if (k.includes('updated')) return rec.updatedAt || '';
+    return '';
+  });
 }
 
 export async function resolveOfficeSheetInfo(
@@ -122,7 +219,7 @@ async function fetchOfficeValues(
   sheetTitle: string,
   spreadsheetId: string = MASTER_SPREADSHEET_ID
 ): Promise<string[][]> {
-  const range = encodeURIComponent(`${escapeSheetTitle(sheetTitle)}!A:M`);
+  const range = encodeURIComponent(`${escapeSheetTitle(sheetTitle)}!A:Z`);
   const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` }
@@ -142,7 +239,8 @@ async function ensureOfficeHeaders(
 ): Promise<string[][]> {
   const rows = await fetchOfficeValues(accessToken, sheetTitle, spreadsheetId);
   if (rows.length === 0 || rows[0].every(c => !String(c || '').trim())) {
-    const range = encodeURIComponent(`${escapeSheetTitle(sheetTitle)}!A1:M1`);
+    const endCol = colIndexToLetter(OFFICE_HEADERS.length - 1);
+    const range = encodeURIComponent(`${escapeSheetTitle(sheetTitle)}!A1:${endCol}1`);
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}?valueInputOption=USER_ENTERED`;
     const res = await fetch(url, {
       method: 'PUT',
@@ -158,15 +256,44 @@ async function ensureOfficeHeaders(
     }
     return [OFFICE_HEADERS];
   }
+
+  const rawHeaderRow = rows[0].map(c => String(c || '').trim());
+  let lastNonEmptyIdx = rawHeaderRow.length - 1;
+  while (lastNonEmptyIdx >= 0 && !rawHeaderRow[lastNonEmptyIdx]) {
+    lastNonEmptyIdx--;
+  }
+  const headerRow = rawHeaderRow.slice(0, lastNonEmptyIdx + 1);
+  const hasAllowedOffCol = headerRow.some(h => isOfficeAllowedOffHeader(h));
+
+  if (!hasAllowedOffCol) {
+    const targetColIdx = headerRow.length;
+    const colLetter = colIndexToLetter(targetColIdx);
+    const range = encodeURIComponent(`${escapeSheetTitle(sheetTitle)}!${colLetter}1`);
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}?valueInputOption=USER_ENTERED`;
+    const res = await fetch(url, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ values: [['Allowed Off Days']] })
+    });
+    if (!res.ok) {
+      const errBody = await res.text();
+      throw new Error(`Failed to add Allowed Off Days column to Office sheet (${res.status}): ${errBody}`);
+    }
+    rows[0] = [...headerRow, 'Allowed Off Days'];
+  }
+
   return rows;
 }
 
 export function parseOfficeStaffMatrix(rows: string[][]): StaffMemberRecord[] {
   if (!rows || rows.length < 2) return [];
-  const headers = rows[0].map(h => String(h || '').trim().toLowerCase());
+  const headers = rows[0].map(h => String(h || '').trim().toLowerCase().replace(/\s+/g, ' '));
 
-  const findCol = (candidates: string[], fallbackIdx: number) => {
-    const exact = headers.findIndex(h => candidates.some(c => h === c));
+  const findCol = (candidates: string[], fallbackIdx: number, exactOnly: string[] = []) => {
+    const exact = headers.findIndex(h => candidates.some(c => h === c) || exactOnly.some(c => h === c));
     if (exact >= 0) return exact;
     const inc = headers.findIndex(h => candidates.some(c => h.includes(c)));
     return inc >= 0 ? inc : fallbackIdx;
@@ -185,6 +312,11 @@ export function parseOfficeStaffMatrix(rows: string[][]): StaffMemberRecord[] {
   const idxRemarks = findCol(['remarks', 'remark', 'note', 'notes'], 10);
   const idxCreated = findCol(['created at', 'created'], 11);
   const idxUpdated = findCol(['updated at', 'updated'], 12);
+  const idxAllowedOff = findCol(
+    OFFICE_ALLOWED_OFF_CONTAINS_HEADERS,
+    -1,
+    OFFICE_ALLOWED_OFF_EXACT_HEADERS
+  );
 
   const records: StaffMemberRecord[] = [];
   for (let i = 1; i < rows.length; i++) {
@@ -194,6 +326,9 @@ export function parseOfficeStaffMatrix(rows: string[][]): StaffMemberRecord[] {
     const id = String(cols[idxId] || `office-row-${i + 1}`).trim();
     const rawSalary = String(cols[idxSalary] || '').replace(/[^0-9.-]/g, '');
     const salary = parseFloat(rawSalary) || 0;
+    const rawJoining = String(cols[idxJoiningDate] || '').trim();
+    const joiningDate = rawJoining ? (parseDateToIso(rawJoining) || rawJoining) : '';
+    const allowedOffDays = idxAllowedOff >= 0 ? normalizeAllowedOffValue(cols[idxAllowedOff]) : undefined;
     const rawStatus = String(cols[idxStatus] || '').trim().toLowerCase();
     const status: 'Active' | 'Inactive' = rawStatus.includes('inactive') ? 'Inactive' : 'Active';
 
@@ -205,8 +340,9 @@ export function parseOfficeStaffMatrix(rows: string[][]): StaffMemberRecord[] {
       phone: String(cols[idxPhone] || '').trim(),
       email: String(cols[idxEmail] || '').trim(),
       address: String(cols[idxAddress] || '').trim(),
-      joiningDate: String(cols[idxJoiningDate] || '').trim(),
+      joiningDate,
       salary,
+      ...(allowedOffDays !== undefined ? { allowedOffDays } : {}),
       status,
       remarks: String(cols[idxRemarks] || '').trim(),
       createdAt: String(cols[idxCreated] || '').trim() || new Date().toISOString(),
@@ -238,7 +374,9 @@ export async function appendOfficeStaffToGoogleSheet(
   const dup = existing.some(r => r.id === record.id);
   if (dup) return;
 
-  const range = encodeURIComponent(`${escapeSheetTitle(title)}!A:M`);
+  const headers = rows[0] || OFFICE_HEADERS;
+  const endCol = colIndexToLetter(Math.max(headers.length, OFFICE_HEADERS.length) - 1);
+  const range = encodeURIComponent(`${escapeSheetTitle(title)}!A:${endCol}`);
   const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
   const res = await fetch(url, {
     method: 'POST',
@@ -247,7 +385,7 @@ export async function appendOfficeStaffToGoogleSheet(
       'Content-Type': 'application/json'
     },
     body: JSON.stringify({
-      values: [recordToRow(record)]
+      values: [recordToRow(record, headers)]
     })
   });
   if (!res.ok) {
@@ -263,11 +401,15 @@ export async function updateOfficeStaffInGoogleSheet(
 ): Promise<void> {
   const { title } = await resolveOfficeSheetInfo(accessToken, spreadsheetId, true);
   const rows = await ensureOfficeHeaders(accessToken, title, spreadsheetId);
+  const headers = rows[0] || OFFICE_HEADERS;
+  const normHeaders = headers.map(h => String(h || '').trim().toLowerCase());
+  const idIdx = Math.max(0, normHeaders.findIndex(h => h === 'id'));
+  const nameIdx = Math.max(1, normHeaders.findIndex(h => h === 'employee name' || h === 'staff name' || h === 'name'));
 
-  let rowIdx = rows.findIndex((cols, idx) => idx > 0 && String(cols[0] || '').trim() === record.id);
+  let rowIdx = rows.findIndex((cols, idx) => idx > 0 && String(cols[idIdx] || '').trim() === record.id);
   if (rowIdx === -1) {
     const nameLower = record.name.trim().toLowerCase();
-    rowIdx = rows.findIndex((cols, idx) => idx > 0 && String(cols[1] || '').trim().toLowerCase() === nameLower);
+    rowIdx = rows.findIndex((cols, idx) => idx > 0 && String(cols[nameIdx] || '').trim().toLowerCase() === nameLower);
   }
 
   if (rowIdx === -1) {
@@ -276,7 +418,9 @@ export async function updateOfficeStaffInGoogleSheet(
   }
 
   const rowNum = rowIdx + 1;
-  const range = encodeURIComponent(`${escapeSheetTitle(title)}!A${rowNum}:M${rowNum}`);
+  const rowValues = recordToRow(record, headers);
+  const endCol = colIndexToLetter(Math.max(rowValues.length, headers.length) - 1);
+  const range = encodeURIComponent(`${escapeSheetTitle(title)}!A${rowNum}:${endCol}${rowNum}`);
   const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}?valueInputOption=USER_ENTERED`;
   const res = await fetch(url, {
     method: 'PUT',
@@ -284,7 +428,7 @@ export async function updateOfficeStaffInGoogleSheet(
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json'
     },
-    body: JSON.stringify({ values: [recordToRow(record)] })
+    body: JSON.stringify({ values: [rowValues] })
   });
   if (!res.ok) {
     const errBody = await res.text();
@@ -350,7 +494,9 @@ export async function syncOfficeStaffToGoogleSheet(
   const missing = localStaff.filter(s => !existingIds.has(s.id));
 
   if (missing.length > 0) {
-    const range = encodeURIComponent(`${escapeSheetTitle(title)}!A:M`);
+    const headers = rows[0] || OFFICE_HEADERS;
+    const endCol = colIndexToLetter(Math.max(headers.length, OFFICE_HEADERS.length) - 1);
+    const range = encodeURIComponent(`${escapeSheetTitle(title)}!A:${endCol}`);
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
     const res = await fetch(url, {
       method: 'POST',
@@ -359,7 +505,7 @@ export async function syncOfficeStaffToGoogleSheet(
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        values: [...missing].reverse().map(recordToRow)
+        values: [...missing].reverse().map(rec => recordToRow(rec, headers))
       })
     });
     if (!res.ok) {
