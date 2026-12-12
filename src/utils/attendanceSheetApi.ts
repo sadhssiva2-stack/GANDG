@@ -229,7 +229,7 @@ export function monthlyPayrollSummaryToSheetPayload(
   const roleDept = [summary.employee.role || '', summary.employee.department || '']
     .filter(Boolean)
     .join(' | ');
-  const breakdown = `Base: ${summary.baseSalary} | Present: ${summary.presentDays} | Off: ${summary.offDays}/${summary.allowedOffDays} | Absent: ${summary.absentDays} | Deduct: ${summary.deductSalary} | Incentive: ${summary.incentiveAmount} | Advance: ${summary.lessAdvanceSalary} | Net: ${summary.netSalary}`;
+  const breakdown = `Base: ${summary.baseSalary} | Present: ${summary.presentDays} | Off: ${summary.offDays} (Paid) | Absent: ${summary.absentDays} | Deduct: ${summary.deductSalary} | Incentive: ${summary.incentiveAmount} | Advance: ${summary.lessAdvanceSalary} | Net: ${summary.netSalary}`;
   return {
     id: `pay-${summary.month}-${summary.employee.id}`,
     entryType: 'Monthly Payroll',
@@ -417,11 +417,60 @@ export function parseAttendanceSheetMatrix(rows: string[][]): ParsedAttendanceSh
   return { attendanceRecords, attendanceAdvances, attendanceIncentives, attendanceProfiles };
 }
 
+interface AttendanceSheetCacheEntry {
+  sheetId: number;
+  title: string;
+  sheetMetaAt: number;
+  headersReady: boolean;
+  rowIndexById: Map<string, number>;
+  rowsFetchedAt: number;
+}
+
+const ATTENDANCE_META_TTL_MS = 5 * 60 * 1000;
+const ATTENDANCE_ROWS_TTL_MS = 60 * 1000;
+const attendanceSheetCache = new Map<string, AttendanceSheetCacheEntry>();
+
+export function invalidateAttendanceSheetCache(spreadsheetId: string = MASTER_SPREADSHEET_ID): void {
+  attendanceSheetCache.delete(spreadsheetId);
+}
+
+function getOrCreateCacheEntry(spreadsheetId: string): AttendanceSheetCacheEntry {
+  let entry = attendanceSheetCache.get(spreadsheetId);
+  if (!entry) {
+    entry = {
+      sheetId: 0,
+      title: ATTENDANCE_SHEET_TITLE,
+      sheetMetaAt: 0,
+      headersReady: false,
+      rowIndexById: new Map<string, number>(),
+      rowsFetchedAt: 0
+    };
+    attendanceSheetCache.set(spreadsheetId, entry);
+  }
+  return entry;
+}
+
+function populateRowIndexCache(spreadsheetId: string, rows: string[][]): void {
+  const entry = getOrCreateCacheEntry(spreadsheetId);
+  const map = new Map<string, number>();
+  for (let i = 1; i < rows.length; i++) {
+    const rowId = String(rows[i]?.[0] || '').trim();
+    if (rowId) map.set(rowId, i + 1);
+  }
+  entry.rowIndexById = map;
+  entry.rowsFetchedAt = Date.now();
+}
+
 export async function resolveAttendanceSheetInfo(
   accessToken: string,
   spreadsheetId: string = MASTER_SPREADSHEET_ID,
   createIfMissing: boolean = true
 ): Promise<{ sheetId: number; title: string }> {
+  const cached = attendanceSheetCache.get(spreadsheetId);
+  if (cached && cached.sheetMetaAt > 0 && Date.now() - cached.sheetMetaAt < ATTENDANCE_META_TTL_MS) {
+    return { sheetId: cached.sheetId, title: cached.title };
+  }
+
   const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets(properties(sheetId,title))`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` }
@@ -438,12 +487,20 @@ export async function resolveAttendanceSheetInfo(
     return t === 'attendance' || t === 'attendance & payroll' || t === 'attendance payroll';
   });
   if (exact?.properties?.title && exact.properties.sheetId !== undefined) {
-    return { sheetId: exact.properties.sheetId, title: exact.properties.title };
+    const entry = getOrCreateCacheEntry(spreadsheetId);
+    entry.sheetId = exact.properties.sheetId;
+    entry.title = exact.properties.title;
+    entry.sheetMetaAt = Date.now();
+    return { sheetId: entry.sheetId, title: entry.title };
   }
 
   const partial = sheets.find(s => (s.properties?.title || '').toLowerCase().includes('attendance'));
   if (partial?.properties?.title && partial.properties.sheetId !== undefined) {
-    return { sheetId: partial.properties.sheetId, title: partial.properties.title };
+    const entry = getOrCreateCacheEntry(spreadsheetId);
+    entry.sheetId = partial.properties.sheetId;
+    entry.title = partial.properties.title;
+    entry.sheetMetaAt = Date.now();
+    return { sheetId: entry.sheetId, title: entry.title };
   }
 
   if (!createIfMissing) {
@@ -475,9 +532,13 @@ export async function resolveAttendanceSheetInfo(
   }
   const createJson = await createRes.json();
   const added = createJson?.replies?.[0]?.addSheet?.properties;
+  const entry = getOrCreateCacheEntry(spreadsheetId);
+  entry.sheetId = typeof added?.sheetId === 'number' ? added.sheetId : 0;
+  entry.title = added?.title || ATTENDANCE_SHEET_TITLE;
+  entry.sheetMetaAt = Date.now();
   return {
-    sheetId: typeof added?.sheetId === 'number' ? added.sheetId : 0,
-    title: added?.title || ATTENDANCE_SHEET_TITLE
+    sheetId: entry.sheetId,
+    title: entry.title
   };
 }
 
@@ -505,6 +566,7 @@ async function ensureAttendanceHeaders(
   spreadsheetId: string = MASTER_SPREADSHEET_ID
 ): Promise<string[][]> {
   const rows = await fetchAttendanceValues(accessToken, sheetTitle, spreadsheetId);
+  const entry = getOrCreateCacheEntry(spreadsheetId);
   if (rows.length === 0 || rows[0].every(c => !String(c || '').trim())) {
     const range = encodeURIComponent(`${escapeSheetTitle(sheetTitle)}!A1:R1`);
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}?valueInputOption=USER_ENTERED`;
@@ -520,8 +582,12 @@ async function ensureAttendanceHeaders(
       const errBody = await res.text();
       throw new Error(`Failed to initialize Attendance headers (${res.status}): ${errBody}`);
     }
+    entry.headersReady = true;
+    populateRowIndexCache(spreadsheetId, [ATTENDANCE_HEADERS]);
     return [ATTENDANCE_HEADERS];
   }
+  entry.headersReady = true;
+  populateRowIndexCache(spreadsheetId, rows);
   return rows;
 }
 
@@ -540,21 +606,27 @@ export async function upsertAttendanceRowsToGoogleSheet(
   spreadsheetId: string = MASTER_SPREADSHEET_ID
 ): Promise<void> {
   if (!payloads || payloads.length === 0) return;
-  const { title } = await resolveAttendanceSheetInfo(accessToken, spreadsheetId, true);
-  const rows = await ensureAttendanceHeaders(accessToken, title, spreadsheetId);
 
-  const rowIndexById = new Map<string, number>();
-  for (let i = 1; i < rows.length; i++) {
-    const rowId = String(rows[i]?.[0] || '').trim();
-    if (rowId) rowIndexById.set(rowId, i + 1); // 1-indexed sheet row number
+  const { title } = await resolveAttendanceSheetInfo(accessToken, spreadsheetId, true);
+  const entry = getOrCreateCacheEntry(spreadsheetId);
+  const hasFreshRowCache =
+    entry.headersReady &&
+    entry.rowsFetchedAt > 0 &&
+    Date.now() - entry.rowsFetchedAt < ATTENDANCE_ROWS_TTL_MS;
+
+  if (!hasFreshRowCache) {
+    await ensureAttendanceHeaders(accessToken, title, spreadsheetId);
   }
 
+  const rowIndexById = entry.rowIndexById;
   const updates: Array<{ range: string; values: (string | number)[][] }> = [];
   const appends: (string | number)[][] = [];
+  const appendedIds: string[] = [];
 
   for (const payload of payloads) {
     const rowArr = payloadToRow(payload);
-    const existingRowNum = rowIndexById.get(payload.id.trim());
+    const idKey = payload.id.trim();
+    const existingRowNum = rowIndexById.get(idKey);
     if (existingRowNum) {
       updates.push({
         range: `${escapeSheetTitle(title)}!A${existingRowNum}:R${existingRowNum}`,
@@ -562,6 +634,7 @@ export async function upsertAttendanceRowsToGoogleSheet(
       });
     } else {
       appends.push(rowArr);
+      appendedIds.push(idKey);
     }
   }
 
@@ -579,6 +652,7 @@ export async function upsertAttendanceRowsToGoogleSheet(
       })
     });
     if (!batchRes.ok) {
+      invalidateAttendanceSheetCache(spreadsheetId);
       const errBody = await batchRes.text();
       throw new Error(`Failed to update Attendance rows (${batchRes.status}): ${errBody}`);
     }
@@ -596,8 +670,27 @@ export async function upsertAttendanceRowsToGoogleSheet(
       body: JSON.stringify({ values: appends })
     });
     if (!appendRes.ok) {
+      invalidateAttendanceSheetCache(spreadsheetId);
       const errBody = await appendRes.text();
       throw new Error(`Failed to append Attendance rows (${appendRes.status}): ${errBody}`);
+    }
+    try {
+      const appendJson = await appendRes.json();
+      const updatedRange = String(appendJson?.updates?.updatedRange || '');
+      const rangeMatch = updatedRange.match(/![A-Z]+(\d+):/i);
+      if (rangeMatch) {
+        const startRow = Number(rangeMatch[1]);
+        if (Number.isFinite(startRow) && startRow >= 2) {
+          appendedIds.forEach((idKey, idx) => {
+            if (idKey) rowIndexById.set(idKey, startRow + idx);
+          });
+          entry.rowsFetchedAt = Date.now();
+        }
+      } else {
+        entry.rowsFetchedAt = 0;
+      }
+    } catch {
+      entry.rowsFetchedAt = 0;
     }
   }
 }
@@ -609,6 +702,7 @@ export async function deleteAttendanceRowFromGoogleSheet(
 ): Promise<boolean> {
   const { sheetId, title } = await resolveAttendanceSheetInfo(accessToken, spreadsheetId, false);
   const rows = await fetchAttendanceValues(accessToken, title, spreadsheetId);
+  populateRowIndexCache(spreadsheetId, rows);
 
   const rowIdx = rows.findIndex((cols, idx) => idx > 0 && String(cols[0] || '').trim() === recordId);
   if (rowIdx === -1) return false;
@@ -636,8 +730,11 @@ export async function deleteAttendanceRowFromGoogleSheet(
     })
   });
   if (!res.ok) {
+    invalidateAttendanceSheetCache(spreadsheetId);
     const errBody = await res.text();
     throw new Error(`Failed to delete row from Attendance page (${res.status}): ${errBody}`);
   }
+  const entry = getOrCreateCacheEntry(spreadsheetId);
+  entry.rowsFetchedAt = 0; // Row indices below deleted row shift
   return true;
 }

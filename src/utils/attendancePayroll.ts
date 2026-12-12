@@ -38,10 +38,10 @@ export interface EmployeeMonthlyPayrollSummary {
   halfDays: number;
   presentDays: number; // fullPresentDays + halfDays * 0.5
   offDays: number;
-  extraOffDays: number; // Math.max(0, offDays - allowedOffDays)
+  extraOffDays: number; // 0 (no salary deduction for Off days given to employees)
   absentDays: number;
   unmarkedDays: number;
-  deductibleDays: number; // extraOffDays + absentDays + halfDays * 0.5
+  deductibleDays: number; // absentDays + halfDays * 0.5
   totalWorkedMinutes: number;
   baseSalary: number;
   deductSalary: number;
@@ -277,8 +277,8 @@ export function calculateEmployeeMonthlyPayroll(params: {
   }
 
   const presentDays = fullPresentDays + halfDays * 0.5;
-  const extraOffDays = Math.max(0, offDays - allowedOffDays);
-  const deductibleDays = extraOffDays + absentDays + halfDays * 0.5;
+  const extraOffDays = 0; // If Off is given to employees, no salary deduction applies
+  const deductibleDays = absentDays + halfDays * 0.5;
   const rawDeductSalary = deductibleDays * perDaySalary;
   const deductSalary = Math.min(baseSalary, Math.round(rawDeductSalary * 100) / 100);
 

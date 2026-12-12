@@ -168,18 +168,15 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
   const [empJoiningDate, setEmpJoiningDate] = useState<string>(getTodayIso);
   const [empStatus, setEmpStatus] = useState<'Active' | 'Inactive'>('Active');
 
+  const [bgSyncState, setBgSyncState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const lastStaffFetchAtRef = useRef<number>(0);
   const storeRef = useRef<DataEntryStore>(store);
   storeRef.current = store;
-  const remarkSyncTimersRef = useRef<Record<string, number>>({});
-
-  useEffect(() => {
-    return () => {
-      Object.values(remarkSyncTimersRef.current).forEach(timerId => {
-        window.clearTimeout(timerId);
-      });
-    };
-  }, []);
+  const pendingSyncPayloadsRef = useRef<Map<string, AttendanceSheetRowPayload>>(new Map());
+  const pendingDeleteIdsRef = useRef<Set<string>>(new Set());
+  const syncDebounceTimerRef = useRef<number | null>(null);
+  const syncSavedClearTimerRef = useRef<number | null>(null);
+  const syncInFlightRef = useRef<Promise<void>>(Promise.resolve());
 
   const mergeRemoteAttendanceIntoStore = useCallback(
     async (remote: ParsedAttendanceSheetData) => {
@@ -251,7 +248,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
 
   const loadOfficeStaff = useCallback(async (force: boolean = false) => {
     const now = Date.now();
-    if (!force && now - lastStaffFetchAtRef.current < 4000) {
+    if (!force && now - lastStaffFetchAtRef.current < 15000) {
       return;
     }
     lastStaffFetchAtRef.current = now;
@@ -413,18 +410,6 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
     });
   }, [employees, searchQuery, deptFilter, statusFilter]);
 
-  const payrollSummaries: EmployeeMonthlyPayrollSummary[] = useMemo(() => {
-    return filteredEmployees.map(emp =>
-      calculateEmployeeMonthlyPayroll({
-        employee: emp,
-        month: selectedMonth,
-        attendanceRecords,
-        advances: mergedAdvances,
-        incentives: attendanceIncentives
-      })
-    );
-  }, [filteredEmployees, selectedMonth, attendanceRecords, mergedAdvances, attendanceIncentives]);
-
   const allEmployeesPayrollSummaries = useMemo(() => {
     return employees.map(emp =>
       calculateEmployeeMonthlyPayroll({
@@ -436,6 +421,11 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       })
     );
   }, [employees, selectedMonth, attendanceRecords, mergedAdvances, attendanceIncentives]);
+
+  const payrollSummaries: EmployeeMonthlyPayrollSummary[] = useMemo(() => {
+    const filteredIds = new Set(filteredEmployees.map(e => e.id));
+    return allEmployeesPayrollSummaries.filter(p => filteredIds.has(p.employee.id));
+  }, [allEmployeesPayrollSummaries, filteredEmployees]);
 
   const selectedPayrollSummary = useMemo(() => {
     if (!selectedEmployeeId) return null;
@@ -586,6 +576,100 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
     [spreadsheetId]
   );
 
+  const flushAttendanceSyncQueue = useCallback(() => {
+    if (syncDebounceTimerRef.current !== null) {
+      window.clearTimeout(syncDebounceTimerRef.current);
+      syncDebounceTimerRef.current = null;
+    }
+
+    const payloads = Array.from(pendingSyncPayloadsRef.current.values());
+    const deleteIds = Array.from(pendingDeleteIdsRef.current.values());
+    if (payloads.length === 0 && deleteIds.length === 0) return Promise.resolve();
+
+    pendingSyncPayloadsRef.current.clear();
+    pendingDeleteIdsRef.current.clear();
+
+    setBgSyncState('saving');
+    if (syncSavedClearTimerRef.current !== null) {
+      window.clearTimeout(syncSavedClearTimerRef.current);
+      syncSavedClearTimerRef.current = null;
+    }
+
+    const job = syncInFlightRef.current.then(async () => {
+      try {
+        for (const delId of deleteIds) {
+          await deleteAttendanceFromSheet(delId);
+        }
+        if (payloads.length > 0) {
+          await syncAttendancePayloads(payloads);
+        }
+      } catch (err) {
+        console.warn('Background attendance sheet sync notice:', err);
+      } finally {
+        if (pendingSyncPayloadsRef.current.size === 0 && pendingDeleteIdsRef.current.size === 0) {
+          setBgSyncState('saved');
+          syncSavedClearTimerRef.current = window.setTimeout(() => {
+            setBgSyncState('idle');
+          }, 2200);
+        }
+      }
+    });
+
+    syncInFlightRef.current = job;
+    return job;
+  }, [deleteAttendanceFromSheet, syncAttendancePayloads]);
+
+  const queueAttendanceSyncPayloads = useCallback(
+    (payloads: AttendanceSheetRowPayload[], delayMs: number = 450) => {
+      payloads.forEach(p => {
+        if (!p?.id) return;
+        pendingDeleteIdsRef.current.delete(p.id);
+        pendingSyncPayloadsRef.current.set(p.id, p);
+      });
+      if (syncDebounceTimerRef.current !== null) {
+        window.clearTimeout(syncDebounceTimerRef.current);
+      }
+      syncDebounceTimerRef.current = window.setTimeout(() => {
+        void flushAttendanceSyncQueue();
+      }, delayMs);
+    },
+    [flushAttendanceSyncQueue]
+  );
+
+  const queueAttendanceDelete = useCallback(
+    (recordId: string, summaryPayload?: AttendanceSheetRowPayload, delayMs: number = 350) => {
+      if (recordId) {
+        pendingSyncPayloadsRef.current.delete(recordId);
+        pendingDeleteIdsRef.current.add(recordId);
+      }
+      if (summaryPayload?.id) {
+        pendingDeleteIdsRef.current.delete(summaryPayload.id);
+        pendingSyncPayloadsRef.current.set(summaryPayload.id, summaryPayload);
+      }
+      if (syncDebounceTimerRef.current !== null) {
+        window.clearTimeout(syncDebounceTimerRef.current);
+      }
+      syncDebounceTimerRef.current = window.setTimeout(() => {
+        void flushAttendanceSyncQueue();
+      }, delayMs);
+    },
+    [flushAttendanceSyncQueue]
+  );
+
+  useEffect(() => {
+    const onPageHide = () => {
+      void flushAttendanceSyncQueue();
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      if (syncSavedClearTimerRef.current !== null) {
+        window.clearTimeout(syncSavedClearTimerRef.current);
+      }
+      void flushAttendanceSyncQueue();
+    };
+  }, [flushAttendanceSyncQueue]);
+
   const buildSummaryPayloadForEmployee = useCallback(
     (
       emp: ResolvedAttendanceEmployee,
@@ -606,7 +690,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
     [currentUser.username]
   );
 
-  const upsertAttendanceEntry = async (
+  const upsertAttendanceEntry = (
     emp: ResolvedAttendanceEmployee,
     dateIso: string,
     patch: Partial<{ status: AttendanceStatus; inTime: string; outTime: string; remarks: string }>
@@ -660,6 +744,9 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
     };
     storeRef.current = nextStore;
 
+    // Instant UI & local/API store update (never block button click on Google Sheet network latency)
+    void onUpdateStore(nextStore, { skipAutoSync: true });
+
     const month = dateIso.slice(0, 7) || selectedMonth;
     const payloads = [
       attendanceRecordToSheetPayload(updatedRecord, emp.monthlySalary),
@@ -672,22 +759,10 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       patch.inTime === undefined &&
       patch.outTime === undefined;
 
-    if (isRemarksOnlyEdit) {
-      await onUpdateStore(nextStore, { skipAutoSync: true });
-      const prevTimer = remarkSyncTimersRef.current[updatedRecord.id];
-      if (prevTimer) window.clearTimeout(prevTimer);
-      remarkSyncTimersRef.current[updatedRecord.id] = window.setTimeout(() => {
-        delete remarkSyncTimersRef.current[updatedRecord.id];
-        void syncAttendancePayloads(payloads);
-      }, 700);
-      return;
-    }
-
-    const synced = await syncAttendancePayloads(payloads);
-    await onUpdateStore(nextStore, synced ? { skipAutoSync: true } : undefined);
+    queueAttendanceSyncPayloads(payloads, isRemarksOnlyEdit ? 700 : 450);
   };
 
-  const handleBulkMarkPresent = async () => {
+  const handleBulkMarkPresent = () => {
     const activeUnmarked = filteredEmployees.filter(emp => {
       if (emp.status !== 'Active') return false;
       return !dailyAttendanceByEmp.has(normalizeEmployeeName(emp.name));
@@ -697,6 +772,9 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       return;
     }
 
+    const latestRecords = Array.isArray(storeRef.current.attendanceRecords)
+      ? storeRef.current.attendanceRecords
+      : attendanceRecords;
     const now = new Date().toISOString();
     const workedMinutes = calculateWorkedMinutes(bulkInTime, bulkOutTime);
     const newRecords: AttendanceRecord[] = activeUnmarked.map(emp => ({
@@ -713,12 +791,13 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       updatedBy: currentUser.username
     }));
 
-    const nextRecords = [...newRecords, ...attendanceRecords];
+    const nextRecords = [...newRecords, ...latestRecords];
     const nextStore: DataEntryStore = {
       ...storeRef.current,
       attendanceRecords: nextRecords
     };
     storeRef.current = nextStore;
+    void onUpdateStore(nextStore, { skipAutoSync: true });
 
     const empById = new Map(activeUnmarked.map(e => [e.id, e]));
     const month = selectedDate.slice(0, 7) || selectedMonth;
@@ -729,24 +808,24 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       )
     ];
 
-    const synced = await syncAttendancePayloads(payloads);
-    await onUpdateStore(nextStore, synced ? { skipAutoSync: true } : undefined);
+    queueAttendanceSyncPayloads(payloads, 200);
     setStatusBanner({
       tone: 'success',
-      text: synced
-        ? `Marked ${newRecords.length} unmarked active staff as Present (${formatTime12Hour(bulkInTime)} – ${formatTime12Hour(bulkOutTime)}) and saved to Attendance sheet.`
-        : `Marked ${newRecords.length} unmarked active staff as Present (${formatTime12Hour(bulkInTime)} – ${formatTime12Hour(bulkOutTime)}) on ${formatDisplayDate(selectedDate)}.`
+      text: `Marked ${newRecords.length} unmarked active staff as Present (${formatTime12Hour(bulkInTime)} – ${formatTime12Hour(bulkOutTime)}) on ${formatDisplayDate(selectedDate)}.`
     });
   };
 
-  const handleClearDayAttendance = async (emp: ResolvedAttendanceEmployee, dateIso: string) => {
+  const handleClearDayAttendance = (emp: ResolvedAttendanceEmployee, dateIso: string) => {
+    const latestRecords = Array.isArray(storeRef.current.attendanceRecords)
+      ? storeRef.current.attendanceRecords
+      : attendanceRecords;
     const empKey = normalizeEmployeeName(emp.name);
-    const targetRec = attendanceRecords.find(
+    const targetRec = latestRecords.find(
       r =>
         r.date === dateIso &&
         (r.employeeId === emp.id || normalizeEmployeeName(r.employeeName) === empKey)
     );
-    const nextRecords = attendanceRecords.filter(
+    const nextRecords = latestRecords.filter(
       r =>
         !(
           r.date === dateIso &&
@@ -755,14 +834,14 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
     );
     const nextStore: DataEntryStore = { ...storeRef.current, attendanceRecords: nextRecords };
     storeRef.current = nextStore;
+    void onUpdateStore(nextStore, { skipAutoSync: true });
 
     const deletedId = targetRec?.id || `att-${dateIso}-${emp.id}`;
     const month = dateIso.slice(0, 7) || selectedMonth;
-    const delOk = await deleteAttendanceFromSheet(deletedId);
-    const sumOk = await syncAttendancePayloads([
+    queueAttendanceDelete(
+      deletedId,
       buildSummaryPayloadForEmployee(emp, month, nextRecords, mergedAdvances, attendanceIncentives)
-    ]);
-    await onUpdateStore(nextStore, delOk && sumOk ? { skipAutoSync: true } : undefined);
+    );
   };
 
   const openAdvanceModalFor = (empId?: string) => {
@@ -776,7 +855,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
     setShowAdvanceModal(true);
   };
 
-  const handleSaveAdvance = async (e: React.FormEvent) => {
+  const handleSaveAdvance = (e: React.FormEvent) => {
     e.preventDefault();
     const emp = employees.find(x => x.id === advEmployeeId);
     const amountNum = Number(advAmount);
@@ -807,25 +886,26 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       attendanceAdvances: nextAttendanceAdvances
     };
     storeRef.current = nextStore;
+    void onUpdateStore(nextStore, { skipAutoSync: true });
+    setShowAdvanceModal(false);
 
     const nextMergedAdvances = [newAdvance, ...mergedAdvances.filter(a => a.id !== newAdvance.id)];
     const advMonth = advDate ? advDate.slice(0, 7) : selectedMonth;
-    const synced = await syncAttendancePayloads([
-      attendanceAdvanceToSheetPayload(newAdvance, emp.id, currentUser.username),
-      buildSummaryPayloadForEmployee(emp, advMonth, attendanceRecords, nextMergedAdvances, attendanceIncentives)
-    ]);
+    queueAttendanceSyncPayloads(
+      [
+        attendanceAdvanceToSheetPayload(newAdvance, emp.id, currentUser.username),
+        buildSummaryPayloadForEmployee(emp, advMonth, attendanceRecords, nextMergedAdvances, attendanceIncentives)
+      ],
+      150
+    );
 
-    await onUpdateStore(nextStore, synced ? { skipAutoSync: true } : undefined);
-    setShowAdvanceModal(false);
     setStatusBanner({
       tone: 'success',
-      text: synced
-        ? `${advType === 'advance' ? 'Advance' : 'Repayment'} of ${formatCurrency(amountNum)} for ${emp.name} saved to Attendance Google Sheet.`
-        : `${advType === 'advance' ? 'Advance' : 'Repayment'} of ${formatCurrency(amountNum)} recorded for ${emp.name}.`
+      text: `${advType === 'advance' ? 'Advance' : 'Repayment'} of ${formatCurrency(amountNum)} recorded for ${emp.name}.`
     });
   };
 
-  const handleDeleteLocalAdvance = async (advanceId: string) => {
+  const handleDeleteLocalAdvance = (advanceId: string) => {
     const target = mergedAdvances.find(a => a.id === advanceId);
     const nextAttendanceAdvances = attendanceAdvances.filter(a => a.id !== advanceId);
     const nextLegacyAdvances = (storeRef.current.advances || []).filter(a => a.id !== advanceId);
@@ -835,9 +915,9 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       advances: nextLegacyAdvances
     };
     storeRef.current = nextStore;
+    void onUpdateStore(nextStore, { skipAutoSync: true });
 
-    const delOk = await deleteAttendanceFromSheet(advanceId);
-    let sumOk = true;
+    let summaryPayload: AttendanceSheetRowPayload | undefined;
     if (target) {
       const emp = employees.find(
         e => normalizeEmployeeName(e.name) === normalizeEmployeeName(target.workerName)
@@ -845,13 +925,17 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       if (emp) {
         const nextMerged = mergedAdvances.filter(a => a.id !== advanceId);
         const advMonth = target.isoDate ? target.isoDate.slice(0, 7) : selectedMonth;
-        sumOk = await syncAttendancePayloads([
-          buildSummaryPayloadForEmployee(emp, advMonth, attendanceRecords, nextMerged, attendanceIncentives)
-        ]);
+        summaryPayload = buildSummaryPayloadForEmployee(
+          emp,
+          advMonth,
+          attendanceRecords,
+          nextMerged,
+          attendanceIncentives
+        );
       }
     }
 
-    await onUpdateStore(nextStore, delOk && sumOk ? { skipAutoSync: true } : undefined);
+    queueAttendanceDelete(advanceId, summaryPayload, 150);
     setStatusBanner({ tone: 'success', text: 'Advance entry removed.' });
   };
 
@@ -864,7 +948,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
     setShowIncentiveModal(true);
   };
 
-  const handleSaveIncentive = async (e: React.FormEvent) => {
+  const handleSaveIncentive = (e: React.FormEvent) => {
     e.preventDefault();
     const emp = employees.find(x => x.id === incEmployeeId);
     const amountNum = Number(incAmount);
@@ -892,43 +976,48 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       attendanceIncentives: nextIncentives
     };
     storeRef.current = nextStore;
-
-    const synced = await syncAttendancePayloads([
-      attendanceIncentiveToSheetPayload(newInc),
-      buildSummaryPayloadForEmployee(emp, month, attendanceRecords, mergedAdvances, nextIncentives)
-    ]);
-
-    await onUpdateStore(nextStore, synced ? { skipAutoSync: true } : undefined);
+    void onUpdateStore(nextStore, { skipAutoSync: true });
     setShowIncentiveModal(false);
+
+    queueAttendanceSyncPayloads(
+      [
+        attendanceIncentiveToSheetPayload(newInc),
+        buildSummaryPayloadForEmployee(emp, month, attendanceRecords, mergedAdvances, nextIncentives)
+      ],
+      150
+    );
+
     setStatusBanner({
       tone: 'success',
-      text: synced
-        ? `Incentive of ${formatCurrency(amountNum)} added for ${emp.name} (${formatMonthLabel(month)}) and saved to Attendance Google Sheet.`
-        : `Incentive of ${formatCurrency(amountNum)} added for ${emp.name} (${formatMonthLabel(month)}).`
+      text: `Incentive of ${formatCurrency(amountNum)} added for ${emp.name} (${formatMonthLabel(month)}).`
     });
   };
 
-  const handleDeleteIncentive = async (incId: string) => {
+  const handleDeleteIncentive = (incId: string) => {
     const target = attendanceIncentives.find(i => i.id === incId);
     const nextIncentives = attendanceIncentives.filter(i => i.id !== incId);
     const nextStore: DataEntryStore = { ...storeRef.current, attendanceIncentives: nextIncentives };
     storeRef.current = nextStore;
+    void onUpdateStore(nextStore, { skipAutoSync: true });
 
-    const delOk = await deleteAttendanceFromSheet(incId);
-    let sumOk = true;
+    let summaryPayload: AttendanceSheetRowPayload | undefined;
     if (target) {
       const emp = employees.find(
         e => e.id === target.employeeId || normalizeEmployeeName(e.name) === normalizeEmployeeName(target.employeeName)
       );
       if (emp) {
         const incMonth = target.month || (target.date ? target.date.slice(0, 7) : selectedMonth);
-        sumOk = await syncAttendancePayloads([
-          buildSummaryPayloadForEmployee(emp, incMonth, attendanceRecords, mergedAdvances, nextIncentives)
-        ]);
+        summaryPayload = buildSummaryPayloadForEmployee(
+          emp,
+          incMonth,
+          attendanceRecords,
+          mergedAdvances,
+          nextIncentives
+        );
       }
     }
 
-    await onUpdateStore(nextStore, delOk && sumOk ? { skipAutoSync: true } : undefined);
+    queueAttendanceDelete(incId, summaryPayload, 150);
     setStatusBanner({ tone: 'success', text: 'Incentive entry removed.' });
   };
 
@@ -1089,20 +1178,16 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       attendanceProfiles: nextProfiles
     };
     storeRef.current = nextStore;
-    const synced = await syncAttendancePayloads([
-      attendanceProfileToSheetPayload(nextProfile, currentUser.username)
-    ]);
-    await onUpdateStore(nextStore, synced ? { skipAutoSync: true } : undefined);
+    void onUpdateStore(nextStore, { skipAutoSync: true });
     setShowEmployeeModal(false);
+    queueAttendanceSyncPayloads([attendanceProfileToSheetPayload(nextProfile, currentUser.username)], 150);
     setStatusBanner({
       tone: 'success',
-      text: synced
-        ? `${cleanName} saved to Attendance Google Sheet with monthly salary ${formatCurrency(salaryNum)} (${allowedOffNum} paid off days/month).`
-        : `${cleanName} saved with monthly salary ${formatCurrency(salaryNum)} (${allowedOffNum} paid off days/month).`
+      text: `${cleanName} saved with monthly salary ${formatCurrency(salaryNum)} (${allowedOffNum} paid off days/month).`
     });
   };
 
-  const handleImportSuggestedEmployee = async (suggestion: { name: string; role: string }) => {
+  const handleImportSuggestedEmployee = (suggestion: { name: string; role: string }) => {
     const now = new Date().toISOString();
     const empId = `staff-imp-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     const newStaff: StaffMemberRecord = {
@@ -1140,10 +1225,8 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
       attendanceProfiles: nextProfiles
     };
     storeRef.current = nextStore;
-    const synced = await syncAttendancePayloads([
-      attendanceProfileToSheetPayload(nextProfile, currentUser.username)
-    ]);
-    await onUpdateStore(nextStore, synced ? { skipAutoSync: true } : undefined);
+    void onUpdateStore(nextStore, { skipAutoSync: true });
+    queueAttendanceSyncPayloads([attendanceProfileToSheetPayload(nextProfile, currentUser.username)], 150);
     setStatusBanner({
       tone: 'success',
       text: `Enrolled ${suggestion.name} (${suggestion.role}) with default ₹15,000 monthly salary.`
@@ -1153,6 +1236,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
   const handleSyncAllAttendanceToSheet = async () => {
     setIsLoadingStaff(true);
     try {
+      await flushAttendanceSyncQueue();
       const empById = new Map(employees.map(e => [e.id, e]));
       const payloads: AttendanceSheetRowPayload[] = [
         ...attendanceRecords.map(r => attendanceRecordToSheetPayload(r, empById.get(r.employeeId)?.monthlySalary)),
@@ -1271,7 +1355,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
             </h2>
           </div>
           <p className="text-xs text-slate-500 mt-1 tabular-nums">
-            {formatMonthLabel(selectedMonth)} · {monthDaysCount} calendar days · 2 paid off days allowed ·{' '}
+            {formatMonthLabel(selectedMonth)} · {monthDaysCount} calendar days · Off days paid (no salary deduction) ·{' '}
             {defaultWorkingBasis} working days salary basis (Monthly Salary ÷ {defaultWorkingBasis})
           </p>
         </div>
@@ -1529,7 +1613,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                 G AND G RUBBERS · Consolidated Monthly Salary Sheet
               </h3>
               <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                {formatMonthLabel(selectedMonth)} · {monthDaysCount} Days · 2 Paid Off Allowed · Working Basis {defaultWorkingBasis} Days · Click any employee to inspect daily In/Out logs &amp; individual salary slip
+                {formatMonthLabel(selectedMonth)} · {monthDaysCount} Days · Off Days Paid (No Deduction) · Working Basis {defaultWorkingBasis} Days · Click any employee to inspect daily In/Out logs &amp; individual salary slip
               </p>
             </div>
 
@@ -1579,7 +1663,6 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                   </tr>
                 ) : (
                   payrollSummaries.map(row => {
-                    const hasExtraOff = row.extraOffDays > 0;
                     return (
                       <tr
                         key={row.employee.id}
@@ -1604,7 +1687,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                                 openEditEmployeeModal(row.employee);
                               }}
                               className="no-print p-1 rounded text-slate-400 hover:text-blue-600 hover:bg-blue-50"
-                              title="Edit Employee Salary & Off Allowance"
+                              title="Edit Employee Salary & Profile"
                             >
                               <Edit3 className="w-3 h-3" />
                             </button>
@@ -1616,15 +1699,11 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                         <td className="px-3 py-3 text-right font-semibold text-emerald-700 tabular-nums whitespace-nowrap">
                           {row.presentDays}
                         </td>
-                        <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
-                          <span className={hasExtraOff ? 'font-semibold text-amber-700' : 'text-slate-700'}>
-                            {row.offDays} / {row.allowedOffDays}
-                          </span>
-                          {hasExtraOff && (
-                            <span className="block text-[10px] text-rose-600 font-medium">
-                              +{row.extraOffDays} extra off
-                            </span>
-                          )}
+                        <td
+                          className="px-3 py-3 text-right tabular-nums whitespace-nowrap"
+                          title="Off given to employee (no salary deduction)"
+                        >
+                          <span className="text-slate-700">{row.offDays}</span>
                         </td>
                         <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
                           <span className={row.absentDays > 0 ? 'font-semibold text-rose-700' : 'text-slate-600'}>
@@ -1763,9 +1842,17 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                 Today
               </button>
 
-              <div className="text-xs text-slate-500 tabular-nums">
-                Present {dailyCounts.present} · Half {dailyCounts.halfDay} · Off {dailyCounts.off} · Absent{' '}
-                {dailyCounts.absent} · Unmarked {dailyCounts.unmarked}
+              <div className="text-xs text-slate-500 tabular-nums flex items-center gap-2">
+                <span>
+                  Present {dailyCounts.present} · Half {dailyCounts.halfDay} · Off {dailyCounts.off} · Absent{' '}
+                  {dailyCounts.absent} · Unmarked {dailyCounts.unmarked}
+                </span>
+                {bgSyncState === 'saving' && (
+                  <span className="text-[11px] font-medium text-blue-600">· Saving to Sheet...</span>
+                )}
+                {bgSyncState === 'saved' && (
+                  <span className="text-[11px] font-medium text-emerald-600">· Saved</span>
+                )}
               </div>
             </div>
 
@@ -2179,9 +2266,10 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                       </strong>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Off Taken</span>
-                      <strong className="text-sm text-amber-700 tabular-nums">
-                        {selectedPayrollSummary.offDays} / {selectedPayrollSummary.allowedOffDays}
+                      <span className="text-slate-500 block">Off Given (Paid)</span>
+                      <strong className="text-sm text-slate-900 tabular-nums">
+                        {selectedPayrollSummary.offDays}{' '}
+                        {selectedPayrollSummary.offDays === 1 ? 'day' : 'days'}
                       </strong>
                     </div>
                     <div>
@@ -2461,15 +2549,15 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                       </strong>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Off Days Taken</span>
+                      <span className="text-slate-500 block">Off Given (Paid)</span>
                       <strong className="text-base text-slate-900 tabular-nums">
-                        {selectedPayrollSummary.offDays} (Allowed {selectedPayrollSummary.allowedOffDays})
+                        {selectedPayrollSummary.offDays}
                       </strong>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Extra Off Deducted</span>
-                      <strong className="text-base text-rose-700 tabular-nums">
-                        {selectedPayrollSummary.extraOffDays}
+                      <span className="text-slate-500 block">Half Days</span>
+                      <strong className="text-base text-slate-900 tabular-nums">
+                        {selectedPayrollSummary.halfDays}
                       </strong>
                     </div>
                     <div>
@@ -2535,7 +2623,7 @@ export const AttendancePayrollView: React.FC<AttendancePayrollViewProps> = ({
                       <div className="divide-y divide-slate-100 text-xs">
                         <div className="flex items-center justify-between px-4 py-2.5">
                           <span className="text-slate-700">
-                            Excess Off &amp; Absent Deduction ({selectedPayrollSummary.deductibleDays} day
+                            Absent &amp; Half-Day Deduction ({selectedPayrollSummary.deductibleDays} day
                             {selectedPayrollSummary.deductibleDays === 1 ? '' : 's'} ×{' '}
                             {formatCurrency(selectedPayrollSummary.perDaySalary)})
                           </span>

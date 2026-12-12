@@ -454,15 +454,18 @@ export default function App() {
   // Merge created/edited/deleted Data Entry changes with live sheet datasets
   const effectiveSheet1Records = useMemo(
     () => applySheet1Overlay(records, dataEntryStore),
-    [records, dataEntryStore]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [records, dataEntryStore.createdSheet1, dataEntryStore.editedSheet1, dataEntryStore.deletedSheet1Ids]
   );
   const effectivePurchaseRecords = useMemo(
     () => applySheet2Overlay(purchaseRecords, dataEntryStore),
-    [purchaseRecords, dataEntryStore]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [purchaseRecords, dataEntryStore.createdSheet2, dataEntryStore.editedSheet2, dataEntryStore.deletedSheet2Ids]
   );
   const effectiveJobWorkRecords = useMemo(
     () => applySheet3Overlay(jobWorkRecords, dataEntryStore),
-    [jobWorkRecords, dataEntryStore]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [jobWorkRecords, dataEntryStore.createdSheet3, dataEntryStore.editedSheet3, dataEntryStore.deletedSheet3Ids]
   );
   const effectiveAdvances = useMemo(() => {
     const sheet4Ids = new Set(sheet4Advances.map(a => a.id));
