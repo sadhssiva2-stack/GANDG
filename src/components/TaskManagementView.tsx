@@ -59,6 +59,7 @@ import {
   syncTasksToGoogleSheet,
   updateTaskInGoogleSheet
 } from '../utils/taskManagementSheetApi';
+import { MalayalamTextarea } from './MalayalamTextarea';
 import {
   AlertTriangle,
   Briefcase,
@@ -2585,37 +2586,38 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Instructions / Notes</label>
-              <textarea
-                rows={2}
-                value={taskNotes}
-                onChange={e => setTaskNotes(e.target.value)}
-                placeholder="Task instructions or work scope..."
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
-              />
-            </div>
+            <MalayalamTextarea
+              id="task-instructions-notes"
+              label="Instructions / Notes"
+              rows={3}
+              value={taskNotes}
+              onChange={setTaskNotes}
+              placeholderEn="Task instructions or work scope..."
+              placeholderMl="ടാസ്ക് നിർദ്ദേശങ്ങൾ മലയാളത്തിൽ ടൈപ്പ് ചെയ്യുക (ഉദാ: nale maram vettanam)..."
+            />
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                {taskStatus === 'Completed' ? 'Reply Note (Completion Update)' : 'Reply Note'}
-              </label>
-              <textarea
-                rows={2}
-                value={taskReplyNote}
-                onChange={e => setTaskReplyNote(e.target.value)}
-                placeholder={
-                  taskStatus === 'Completed'
-                    ? 'Enter completion reply note...'
-                    : 'Add reply note or update...'
-                }
-                className={`w-full px-3 py-2 text-xs bg-white border rounded-lg focus:outline-none ${
-                  taskStatus === 'Completed'
-                    ? 'border-emerald-300 focus:border-emerald-600'
-                    : 'border-slate-200 focus:border-blue-500'
-                }`}
-              />
-            </div>
+            <MalayalamTextarea
+              id="task-reply-note"
+              label={taskStatus === 'Completed' ? 'Reply Note (Completion Update)' : 'Reply Note'}
+              rows={2}
+              value={taskReplyNote}
+              onChange={setTaskReplyNote}
+              placeholderEn={
+                taskStatus === 'Completed'
+                  ? 'Enter completion reply note...'
+                  : 'Add reply note or update...'
+              }
+              placeholderMl={
+                taskStatus === 'Completed'
+                  ? 'ജോലി പൂർത്തിയായ വിവരങ്ങൾ മലയാളത്തിൽ ടൈപ്പ് ചെയ്യുക...'
+                  : 'മറുപടി കുറിപ്പ് മലയാളത്തിൽ ടൈപ്പ് ചെയ്യുക...'
+              }
+              className={
+                taskStatus === 'Completed'
+                  ? 'border-emerald-300 focus:border-emerald-600'
+                  : 'border-slate-200 focus:border-blue-500'
+              }
+            />
 
             <button
               type="submit"
@@ -2874,19 +2876,17 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                   </button>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Reply Note
-                  </label>
-                  <textarea
-                    rows={3}
-                    autoFocus
-                    value={completingReplyNote}
-                    onChange={e => setCompletingReplyNote(e.target.value)}
-                    placeholder="Enter completion details or reply note..."
-                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
-                  />
-                </div>
+                <MalayalamTextarea
+                  id="complete-task-reply-note"
+                  label="Reply Note"
+                  rows={3}
+                  autoFocus
+                  value={completingReplyNote}
+                  onChange={setCompletingReplyNote}
+                  placeholderEn="Enter completion details or reply note..."
+                  placeholderMl="ജോലി പൂർത്തിയായ വിവരങ്ങൾ മലയാളത്തിൽ ടൈപ്പ് ചെയ്യുക..."
+                  className="border-slate-200 focus:border-emerald-600"
+                />
 
                 <div className="flex items-center justify-end gap-2 pt-1">
                   <button
