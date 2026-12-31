@@ -33,6 +33,7 @@ export type AppsScriptSheetKey =
   | 'scrapPurchase'
   | 'office'
   | 'taskManagement'
+  | 'taskTitle'
   | 'job'
   | 'materials'
   | 'jobWork'
@@ -59,6 +60,7 @@ const APPS_SCRIPT_BATCH_KEY_BY_SHEET: Record<string, string> = {
   scrapPurchase: 'scrapPurchases',
   office: 'staffDetails',
   taskManagement: 'tasks',
+  taskTitle: 'customTaskTitles',
   job: 'customJobTypes',
   materials: 'materials',
   jobWork: 'jobWorks',
@@ -406,6 +408,9 @@ export async function syncWithAppsScript(payload: {
       scrapPurchases: (store.scrapPurchases || []).filter(r => notSynced(r.id)),
       staffDetails: (store.staffDetails || []).filter(r => notSynced(r.id)),
       tasks: (store.tasks || []).filter(r => notSynced(r.id)),
+      customTaskTitles: (store.customTaskTitles || []).filter((tt: any) =>
+        typeof tt === 'string' ? true : notSynced(tt?.id)
+      ),
       customJobTypes: (store.customJobTypes || []).filter((jt: any) =>
         typeof jt === 'string' ? true : notSynced(jt?.id)
       ),
@@ -773,7 +778,13 @@ const OFFICE_HEADERS = [
 const TASK_MANAGEMENT_SHEET_NAME = 'Task Management';
 const TASK_MANAGEMENT_HEADERS = [
   'ID', 'Task Title', 'Assigned To', 'Due Date', 'Priority',
-  'Status', 'Instructions / Notes', 'Reply Note', 'Created At', 'Updated At'
+  'Status', 'Instructions / Notes', 'Reply Note', 'Created At', 'Updated At',
+  'Place of Work', 'Salary', 'Expenses'
+];
+
+const TASK_TITLES_SHEET_NAME = 'Task Titles';
+const TASK_TITLES_HEADERS = [
+  'ID', 'Task Title', 'Created At'
 ];
 
 const JOB_SHEET_NAME = 'job';
@@ -981,6 +992,15 @@ function getOrCreateTaskManagementSheet_(ss) {
     TASK_MANAGEMENT_SHEET_NAME,
     ['task management', 'tasks', 'task'],
     TASK_MANAGEMENT_HEADERS
+  );
+}
+
+function getOrCreateTaskTitlesSheet_(ss) {
+  return getOrCreateMasterSheet_(
+    ss,
+    TASK_TITLES_SHEET_NAME,
+    ['task titles', 'task title', 'task title list'],
+    TASK_TITLES_HEADERS
   );
 }
 
@@ -1839,6 +1859,37 @@ function upsertTaskManagement_(sheet, rec) {
   const id = rec.id || ('task-' + Date.now());
   const title = String(rec.title || '').trim();
   if (!title) return { action: 'skipped', id: id };
+
+  // Ensure newer optional columns exist on older sheets without shifting columns A-J
+  let headerRow = sheet.getLastRow() > 0
+    ? sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), TASK_MANAGEMENT_HEADERS.length)).getValues()[0]
+    : TASK_MANAGEMENT_HEADERS.slice();
+  const normHeaders = headerRow.map(function (h) { return String(h || '').trim().toLowerCase(); });
+  const extraCols = ['Place of Work', 'Salary', 'Expenses'];
+  extraCols.forEach(function (label) {
+    if (normHeaders.indexOf(label.toLowerCase()) === -1) {
+      let emptyIdx = -1;
+      for (let c = 0; c < headerRow.length; c++) {
+        if (!String(headerRow[c] || '').trim()) { emptyIdx = c; break; }
+      }
+      if (emptyIdx >= 0) {
+        headerRow[emptyIdx] = label;
+        normHeaders[emptyIdx] = label.toLowerCase();
+      } else {
+        headerRow.push(label);
+        normHeaders.push(label.toLowerCase());
+      }
+      sheet.getRange(1, 1, 1, headerRow.length).setValues([headerRow]);
+    }
+  });
+
+  const salaryVal = rec.salary !== undefined && rec.salary !== null && rec.salary !== '' && !isNaN(Number(rec.salary))
+    ? Number(rec.salary)
+    : '';
+  const expensesVal = rec.expenses !== undefined && rec.expenses !== null && rec.expenses !== '' && !isNaN(Number(rec.expenses))
+    ? Number(rec.expenses)
+    : '';
+
   const rowValues = [
     id,
     title,
@@ -1849,7 +1900,10 @@ function upsertTaskManagement_(sheet, rec) {
     rec.notes || '',
     rec.replyNote || '',
     rec.createdAt || new Date().toISOString(),
-    rec.updatedAt || ''
+    rec.updatedAt || '',
+    rec.site || '',
+    salaryVal,
+    expensesVal
   ];
   const lastRow = sheet.getLastRow();
   if (lastRow > 1) {
@@ -1861,6 +1915,47 @@ function upsertTaskManagement_(sheet, rec) {
       }
     }
   }
+  sheet.appendRow(rowValues);
+  return { action: 'appended', id: id };
+}
+
+function upsertTaskTitle_(sheet, rec) {
+  const title = String(rec.taskTitle || rec.title || rec.name || '').trim();
+  if (!title) return { action: 'skipped', id: '' };
+  const id = rec.id || ('tt-' + Date.now());
+  const lastCol = Math.max(sheet.getLastColumn(), TASK_TITLES_HEADERS.length);
+  const rawHeaders = sheet.getLastRow() > 0 ? sheet.getRange(1, 1, 1, lastCol).getValues()[0] : TASK_TITLES_HEADERS;
+  const normHeaders = rawHeaders.map(function (h) { return String(h || '').trim().toLowerCase(); });
+  const titleColIdx = normHeaders.indexOf('task title') >= 0
+    ? normHeaders.indexOf('task title')
+    : (normHeaders.indexOf('title') >= 0 ? normHeaders.indexOf('title') : 1);
+
+  const lastRow = sheet.getLastRow();
+  if (lastRow > 1) {
+    const rows = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    for (let i = 0; i < rows.length; i++) {
+      if (String(rows[i][titleColIdx] || '').trim().toLowerCase() === title.toLowerCase()) {
+        return { action: 'skipped', id: String(rows[i][0] || id) };
+      }
+    }
+  }
+
+  const createdAt = rec.createdAt || new Date().toISOString();
+  const valByHeader = {
+    'id': id,
+    'task title': title,
+    'title': title,
+    'task name': title,
+    'created at': createdAt,
+    'created': createdAt
+  };
+  const fallbackRow = [id, title, createdAt];
+  const rowValues = normHeaders.map(function (h, idx) {
+    if (h && Object.prototype.hasOwnProperty.call(valByHeader, h)) {
+      return valByHeader[h];
+    }
+    return idx < fallbackRow.length ? fallbackRow[idx] : '';
+  });
   sheet.appendRow(rowValues);
   return { action: 'appended', id: id };
 }
@@ -2257,6 +2352,8 @@ function doGet(e) {
     sheet = getOrCreateOfficeSheet_(ss);
   } else if (sheetKey === 'taskManagement') {
     sheet = getOrCreateTaskManagementSheet_(ss);
+  } else if (sheetKey === 'taskTitle') {
+    sheet = getOrCreateTaskTitlesSheet_(ss);
   } else if (sheetKey === 'job') {
     sheet = getOrCreateJobSheet_(ss);
   } else if (sheetKey === 'materials') {
@@ -2319,6 +2416,7 @@ function doPost(e) {
       const scrapPurchaseSheet = (body.scrapPurchases && body.scrapPurchases.length > 0) ? getOrCreateScrapPurchaseSheet_(ss) : null;
       const officeSheet = (body.staffDetails && body.staffDetails.length > 0) ? getOrCreateOfficeSheet_(ss) : null;
       const taskManagementSheet = (body.tasks && body.tasks.length > 0) ? getOrCreateTaskManagementSheet_(ss) : null;
+      const taskTitlesSheet = (body.customTaskTitles && body.customTaskTitles.length > 0) ? getOrCreateTaskTitlesSheet_(ss) : null;
       const jobSheet = (body.customJobTypes && body.customJobTypes.length > 0) ? getOrCreateJobSheet_(ss) : null;
       const materialsSheet = (body.materials && body.materials.length > 0) ? getOrCreateMaterialsSheet_(ss) : null;
       const jobWorkSheet = (body.jobWorks && body.jobWorks.length > 0) ? getOrCreateJobWorkSheet_(ss) : null;
@@ -2492,6 +2590,21 @@ function doPost(e) {
           if (t && t.id) {
             syncedIds[t.id] = new Date().toISOString();
             batchSyncedIds.push(t.id);
+          }
+        });
+      }
+      if (taskTitlesSheet) {
+        (body.customTaskTitles || []).forEach(function (tt) {
+          const titleText = typeof tt === 'string' ? tt : (tt && (tt.taskTitle || tt.title || tt.name)) || '';
+          const rec = typeof tt === 'string'
+            ? { taskTitle: titleText }
+            : { id: tt.id, taskTitle: titleText, createdAt: tt.createdAt };
+          const res = upsertTaskTitle_(taskTitlesSheet, rec);
+          if (res.action === 'appended') pushed++;
+          const trackId = (tt && tt.id) || res.id;
+          if (trackId) {
+            syncedIds[trackId] = new Date().toISOString();
+            batchSyncedIds.push(trackId);
           }
         });
       }
@@ -2976,6 +3089,35 @@ function doPost(e) {
           }
         }
         return jsonResponse_({ success: false, error: 'Task ID not found in Task Management sheet' });
+      }
+    }
+
+    if (sheetKey === 'taskTitle') {
+      const taskTitlesSheet = getOrCreateTaskTitlesSheet_(ss);
+      if (action === 'append' || action === 'update') {
+        const res = upsertTaskTitle_(taskTitlesSheet, body.record || {});
+        if (res.id) {
+          syncedIds[res.id] = new Date().toISOString();
+          props.setProperty('SYNCED_RECORD_IDS', JSON.stringify(syncedIds));
+        }
+        SpreadsheetApp.flush();
+        return jsonResponse_({ success: true, action: res.action, id: res.id });
+      }
+      if (action === 'delete' && body.id) {
+        const lastRow = taskTitlesSheet.getLastRow();
+        if (lastRow > 1) {
+          const ids = taskTitlesSheet.getRange(2, 1, lastRow - 1, 1).getValues();
+          for (let i = 0; i < ids.length; i++) {
+            if (String(ids[i][0]).trim() === String(body.id).trim()) {
+              taskTitlesSheet.deleteRow(i + 2);
+              delete syncedIds[body.id];
+              props.setProperty('SYNCED_RECORD_IDS', JSON.stringify(syncedIds));
+              SpreadsheetApp.flush();
+              return jsonResponse_({ success: true, deleted: body.id });
+            }
+          }
+        }
+        return jsonResponse_({ success: false, error: 'Task Title ID not found in Task Titles sheet' });
       }
     }
 

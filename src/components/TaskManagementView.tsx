@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   DataEntryStore,
   JobWorkRecord,
@@ -22,7 +22,8 @@ import {
   fetchLiveSiteRecords,
   fetchLiveSupervisorRecords,
   fetchLiveTapperRecords,
-  fetchLiveTaskManagementRecords
+  fetchLiveTaskManagementRecords,
+  fetchLiveTaskTitles
 } from '../utils/csvParser';
 import {
   clearCachedAccessToken,
@@ -59,16 +60,35 @@ import {
   syncTasksToGoogleSheet,
   updateTaskInGoogleSheet
 } from '../utils/taskManagementSheetApi';
+import {
+  appendTaskTitleToGoogleSheet,
+  readTaskTitlesFromGoogleSheet,
+  syncTaskTitlesToGoogleSheet
+} from '../utils/taskTitleSheetApi';
 import { MalayalamTextarea } from './MalayalamTextarea';
+import {
+  buildWorkerLabourSplits,
+  formatQtySummary,
+  formatWorkerNames,
+  groupSplitsByDate,
+  parseWorkerNames,
+  splitAmountEqually,
+  summarizeByWorker
+} from '../utils/jobWorkWorkers';
+import { exportJobWorkLabourPdf } from '../utils/jobWorkPdf';
 import {
   AlertTriangle,
   Briefcase,
+  Check,
   CheckCircle2,
+  ChevronDown,
   ClipboardList,
   Clock,
   Download,
   Edit3,
   FileSpreadsheet,
+  IndianRupee,
+  MapPin,
   MessageSquare,
   Minus,
   Package,
@@ -110,6 +130,27 @@ function getTodayIso(): string {
   return `${y}-${m}-${d}`;
 }
 
+function parseAssignees(raw?: string): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(',')) {
+    const clean = part.trim();
+    if (!clean || clean.toLowerCase() === 'unassigned') continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(clean);
+    }
+  }
+  return result;
+}
+
+function formatAssignees(list: string[]): string {
+  const clean = parseAssignees(list.join(','));
+  return clean.length > 0 ? clean.join(', ') : 'Unassigned';
+}
+
 export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
   store,
   onUpdateStore,
@@ -124,6 +165,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
   const [googleOfficeStaff, setGoogleOfficeStaff] = useState<StaffMemberRecord[]>([]);
   const [googleSupervisors, setGoogleSupervisors] = useState<MasterEntityRecord[]>([]);
   const [googleTasks, setGoogleTasks] = useState<TaskItem[]>([]);
+  const [googleTaskTitles, setGoogleTaskTitles] = useState<string[]>([]);
   const [googleJobTypes, setGoogleJobTypes] = useState<string[]>([]);
   const [googleMaterials, setGoogleMaterials] = useState<MaterialItem[]>([]);
   const [googleJobWorks, setGoogleJobWorks] = useState<JobWorkRecord[]>([]);
@@ -131,6 +173,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
   const [deletedJobWorkIds, setDeletedJobWorkIds] = useState<Set<string>>(() => new Set());
   const [isLoadingMasters, setIsLoadingMasters] = useState<boolean>(false);
   const [isSavingTask, setIsSavingTask] = useState<boolean>(false);
+  const [isSavingTaskTitle, setIsSavingTaskTitle] = useState<boolean>(false);
   const [isSavingJobWork, setIsSavingJobWork] = useState<boolean>(false);
   const [isSavingJobType, setIsSavingJobType] = useState<boolean>(false);
   const [isSavingJobMaterial, setIsSavingJobMaterial] = useState<boolean>(false);
@@ -181,6 +224,19 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
         return res.data || [];
       };
 
+      const loadTaskTitles = async (): Promise<string[]> => {
+        if (token) {
+          try {
+            return await readTaskTitlesFromGoogleSheet(token, spreadsheetId);
+          } catch {
+            const fallback = await fetchLiveTaskTitles(targetSheetUrl);
+            return fallback.data || [];
+          }
+        }
+        const res = await fetchLiveTaskTitles(targetSheetUrl);
+        return res.data || [];
+      };
+
       const loadJobCatalog = async (): Promise<{ jobTypes: string[]; materials: MaterialItem[] }> => {
         if (token) {
           try {
@@ -220,7 +276,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
         return res.data || [];
       };
 
-      const [sitesRes, tappersRes, officeRes, supervisorsRes, tasksRes, jobCatRes, materialsRes, jobWorksRes] =
+      const [sitesRes, tappersRes, officeRes, supervisorsRes, tasksRes, taskTitlesRes, jobCatRes, materialsRes, jobWorksRes] =
         await Promise.allSettled([
           token
             ? readSitesFromGoogleSheet(token, spreadsheetId)
@@ -233,6 +289,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
             ? readSupervisorsFromGoogleSheet(token, spreadsheetId)
             : fetchLiveSupervisorRecords(targetSheetUrl).then(r => r.data || []),
           loadTasks(),
+          loadTaskTitles(),
           loadJobCatalog(),
           loadMaterialsPage(),
           loadJobWorkPage()
@@ -252,6 +309,9 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
       }
       if (tasksRes.status === 'fulfilled' && Array.isArray(tasksRes.value)) {
         setGoogleTasks(tasksRes.value);
+      }
+      if (taskTitlesRes.status === 'fulfilled' && Array.isArray(taskTitlesRes.value)) {
+        setGoogleTaskTitles(taskTitlesRes.value);
       }
       if (jobCatRes.status === 'fulfilled' && jobCatRes.value) {
         setGoogleJobTypes(jobCatRes.value.jobTypes || []);
@@ -574,6 +634,52 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
     }
   };
 
+  const persistTaskTitleToGoogleSheet = async (
+    payload: { id: string; taskTitle: string; createdAt: string },
+    tokenOverride?: string | null
+  ): Promise<{ synced: boolean; error?: string }> => {
+    const token = tokenOverride !== undefined ? tokenOverride : accessToken;
+    if (token) {
+      try {
+        await appendTaskTitleToGoogleSheet(
+          token,
+          payload.taskTitle,
+          payload.id,
+          spreadsheetId,
+          payload.createdAt
+        );
+        void markAppsScriptSyncedIds([payload.id]);
+        return { synced: true };
+      } catch (err: any) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('401')) {
+          clearCachedAccessToken();
+          setAccessToken(null);
+        } else {
+          return { synced: false, error: msg };
+        }
+      }
+    }
+
+    try {
+      const scriptRes = await syncWithAppsScript({
+        action: 'append',
+        sheet: 'taskTitle',
+        record: {
+          id: payload.id,
+          taskTitle: payload.taskTitle,
+          createdAt: payload.createdAt
+        }
+      });
+      if (scriptRes.success) {
+        return { synced: true };
+      }
+      return { synced: false, error: scriptRes.message };
+    } catch (err: any) {
+      return { synced: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
   const persistMaterialToMaterialsSheet = async (
     material: MaterialItem,
     tokenOverride?: string | null
@@ -657,8 +763,9 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
       setAccessToken(result.accessToken);
       setIsSyncingTasks(true);
       try {
-        const [syncedTasks, syncedJobCatalog, syncedMaterials, syncedJobWorks] = await Promise.all([
+        const [syncedTasks, syncedTaskTitles, syncedJobCatalog, syncedMaterials, syncedJobWorks] = await Promise.all([
           syncTasksToGoogleSheet(result.accessToken, store.tasks || [], spreadsheetId),
+          syncTaskTitlesToGoogleSheet(result.accessToken, store.customTaskTitles || [], spreadsheetId),
           syncJobCatalogToGoogleSheet(
             result.accessToken,
             store.customJobTypes || [],
@@ -669,18 +776,20 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
           syncJobWorksToJobWorkSheet(result.accessToken, store.createdSheet3 || [], spreadsheetId)
         ]);
         setGoogleTasks(syncedTasks.allRecords);
+        setGoogleTaskTitles(syncedTaskTitles.taskTitles);
         setGoogleJobTypes(syncedJobCatalog.catalog.jobTypes);
         setGoogleMaterials(syncedMaterials.allRecords);
         setGoogleJobWorks(syncedJobWorks.allRecords);
         await refreshMasterLists(result.accessToken);
         const totalPushed =
           syncedTasks.pushedCount +
+          syncedTaskTitles.pushedCount +
           syncedJobCatalog.pushedCount +
           syncedMaterials.pushedCount +
           syncedJobWorks.pushedCount;
         showSuccess(
           totalPushed > 0
-            ? `Connected as ${result.user.email} and synced ${syncedTasks.pushedCount} task(s), ${syncedJobWorks.pushedCount} job work(s), ${syncedJobCatalog.pushedCount} job type(s) & ${syncedMaterials.pushedCount} material(s).`
+            ? `Connected as ${result.user.email} and synced ${syncedTasks.pushedCount} task(s), ${syncedTaskTitles.pushedCount} task title(s), ${syncedJobWorks.pushedCount} job work(s), ${syncedJobCatalog.pushedCount} job type(s) & ${syncedMaterials.pushedCount} material(s).`
             : `Connected to Google Sheet as ${result.user.email}.`
         );
       } finally {
@@ -698,8 +807,9 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
     }
     setIsSyncingTasks(true);
     try {
-      const [syncedTasks, syncedJobCatalog, syncedMaterials, syncedJobWorks] = await Promise.all([
+      const [syncedTasks, syncedTaskTitles, syncedJobCatalog, syncedMaterials, syncedJobWorks] = await Promise.all([
         syncTasksToGoogleSheet(accessToken, tasks, spreadsheetId),
+        syncTaskTitlesToGoogleSheet(accessToken, store.customTaskTitles || [], spreadsheetId),
         syncJobCatalogToGoogleSheet(
           accessToken,
           store.customJobTypes || [],
@@ -710,18 +820,20 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
         syncJobWorksToJobWorkSheet(accessToken, store.createdSheet3 || [], spreadsheetId)
       ]);
       setGoogleTasks(syncedTasks.allRecords);
+      setGoogleTaskTitles(syncedTaskTitles.taskTitles);
       setGoogleJobTypes(syncedJobCatalog.catalog.jobTypes);
       setGoogleMaterials(syncedMaterials.allRecords);
       setGoogleJobWorks(syncedJobWorks.allRecords);
       const totalPushed =
         syncedTasks.pushedCount +
+        syncedTaskTitles.pushedCount +
         syncedJobCatalog.pushedCount +
         syncedMaterials.pushedCount +
         syncedJobWorks.pushedCount;
       showSuccess(
         totalPushed > 0
-          ? `Synced ${syncedTasks.pushedCount} task(s), ${syncedJobWorks.pushedCount} job work(s) to "${syncedJobWorks.sheetTitle}", ${syncedJobCatalog.pushedCount} job type(s) to "${syncedJobCatalog.sheetTitle}" & ${syncedMaterials.pushedCount} material(s) to "${syncedMaterials.sheetTitle}".`
-          : `Google Sheets ("${syncedTasks.sheetTitle}", "${syncedJobWorks.sheetTitle}", "${syncedJobCatalog.sheetTitle}" & "${syncedMaterials.sheetTitle}") are up to date.`
+          ? `Synced ${syncedTasks.pushedCount} task(s), ${syncedTaskTitles.pushedCount} task title(s) to "${syncedTaskTitles.sheetTitle}", ${syncedJobWorks.pushedCount} job work(s) to "${syncedJobWorks.sheetTitle}", ${syncedJobCatalog.pushedCount} job type(s) to "${syncedJobCatalog.sheetTitle}" & ${syncedMaterials.pushedCount} material(s) to "${syncedMaterials.sheetTitle}".`
+          : `Google Sheets ("${syncedTasks.sheetTitle}", "${syncedTaskTitles.sheetTitle}", "${syncedJobWorks.sheetTitle}", "${syncedJobCatalog.sheetTitle}" & "${syncedMaterials.sheetTitle}") are up to date.`
       );
     } catch (err: any) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -738,28 +850,183 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
   // ==================== 1. CREATE TASK STATE & HANDLERS ====================
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [taskTitle, setTaskTitle] = useState('');
-  const [taskAssignee, setTaskAssignee] = useState('');
+  const [taskSite, setTaskSite] = useState('');
+  const [taskAssignees, setTaskAssignees] = useState<string[]>([]);
+  const [taskAssigneePickerOpen, setTaskAssigneePickerOpen] = useState(false);
+  const [taskAssigneeSearch, setTaskAssigneeSearch] = useState('');
+  const taskAssigneePickerRef = useRef<HTMLDivElement | null>(null);
   const [taskPriority, setTaskPriority] = useState<TaskPriority>('Medium');
   const [taskStatus, setTaskStatus] = useState<TaskStatus>('Pending');
   const [taskDueDate, setTaskDueDate] = useState(getTodayIso);
+  const [taskSalary, setTaskSalary] = useState('');
+  const [taskExpenses, setTaskExpenses] = useState('');
   const [taskNotes, setTaskNotes] = useState('');
   const [taskReplyNote, setTaskReplyNote] = useState('');
   const [completingTask, setCompletingTask] = useState<TaskItem | null>(null);
   const [completingReplyNote, setCompletingReplyNote] = useState('');
+  const [completingSalary, setCompletingSalary] = useState('');
+  const [completingExpenses, setCompletingExpenses] = useState('');
+  const [costModalTask, setCostModalTask] = useState<TaskItem | null>(null);
+  const [costModalSalary, setCostModalSalary] = useState('');
+  const [costModalExpenses, setCostModalExpenses] = useState('');
+  const [isSavingTaskCost, setIsSavingTaskCost] = useState(false);
   const [inlineReplyTaskId, setInlineReplyTaskId] = useState<string | null>(null);
   const [inlineReplyText, setInlineReplyText] = useState('');
 
   const [taskSearch, setTaskSearch] = useState('');
   const [taskStatusFilter, setTaskStatusFilter] = useState<'ALL' | TaskStatus>('ALL');
   const [taskPriorityFilter, setTaskPriorityFilter] = useState<'ALL' | TaskPriority>('ALL');
+  const [showAddTaskTitle, setShowAddTaskTitle] = useState(false);
+  const [newTaskTitleName, setNewTaskTitleName] = useState('');
+
+  useEffect(() => {
+    if (!taskAssigneePickerOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        taskAssigneePickerRef.current &&
+        !taskAssigneePickerRef.current.contains(event.target as Node)
+      ) {
+        setTaskAssigneePickerOpen(false);
+        setTaskAssigneeSearch('');
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setTaskAssigneePickerOpen(false);
+        setTaskAssigneeSearch('');
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [taskAssigneePickerOpen]);
+
+  const availableAssigneeOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    officeEmployeeOptions.forEach(name => {
+      const clean = name.trim();
+      if (clean && !map.has(clean.toLowerCase())) map.set(clean.toLowerCase(), clean);
+    });
+    taskAssignees.forEach(name => {
+      const clean = name.trim();
+      if (clean && !map.has(clean.toLowerCase())) map.set(clean.toLowerCase(), clean);
+    });
+    return Array.from(map.values());
+  }, [officeEmployeeOptions, taskAssignees]);
+
+  const filteredAssigneeOptions = useMemo(() => {
+    const q = taskAssigneeSearch.trim().toLowerCase();
+    if (!q) return availableAssigneeOptions;
+    return availableAssigneeOptions.filter(name => name.toLowerCase().includes(q));
+  }, [availableAssigneeOptions, taskAssigneeSearch]);
+
+  const toggleTaskAssignee = (name: string) => {
+    const clean = name.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    setTaskAssignees(prev =>
+      prev.some(item => item.toLowerCase() === key)
+        ? prev.filter(item => item.toLowerCase() !== key)
+        : [...prev, clean]
+    );
+  };
+
+  // Task Titles from the Task Titles page in Google Sheet (+ locally added customTaskTitles)
+  const taskTitleOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    googleTaskTitles.forEach(t => {
+      const clean = (t || '').trim();
+      if (clean && !map.has(clean.toLowerCase())) map.set(clean.toLowerCase(), clean);
+    });
+    (store.customTaskTitles || []).forEach(t => {
+      const clean = (t || '').trim();
+      if (clean && !map.has(clean.toLowerCase())) map.set(clean.toLowerCase(), clean);
+    });
+    return Array.from(map.values()).sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: 'base' })
+    );
+  }, [googleTaskTitles, store.customTaskTitles]);
+
+  const handleAddNewTaskTitle = async () => {
+    const cleaned = newTaskTitleName.trim();
+    if (!cleaned) {
+      showError('Please enter a new Task Title.');
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const ttId = `tt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const existingMatch = taskTitleOptions.find(t => t.toLowerCase() === cleaned.toLowerCase());
+    const alreadyInSheet = googleTaskTitles.some(t => t.trim().toLowerCase() === cleaned.toLowerCase());
+
+    setIsSavingTaskTitle(true);
+    try {
+      const targetName = existingMatch || cleaned;
+      const storePromise = !existingMatch
+        ? Promise.resolve(
+            onUpdateStore(
+              {
+                ...store,
+                customTaskTitles: Array.from(new Set([...(store.customTaskTitles || []), cleaned]))
+              },
+              { skipAutoSync: true }
+            )
+          )
+        : Promise.resolve();
+      setTaskTitle(targetName);
+      setShowAddTaskTitle(false);
+      setNewTaskTitleName('');
+
+      if (!alreadyInSheet) {
+        const [, sheetRes] = await Promise.all([
+          storePromise,
+          persistTaskTitleToGoogleSheet({
+            id: ttId,
+            taskTitle: targetName,
+            createdAt: nowIso
+          })
+        ]);
+        if (sheetRes.synced) {
+          setGoogleTaskTitles(prev =>
+            prev.some(t => t.trim().toLowerCase() === targetName.toLowerCase()) ? prev : [...prev, targetName]
+          );
+          showSuccess(`Saved Task Title "${targetName}" to "Task Titles" page in Google Sheet.`);
+        } else {
+          showWarn(
+            `Added Task Title "${targetName}" locally. Click "Connect Google Sheet" (or update Code.gs) to save directly to the "Task Titles" page.`
+          );
+        }
+      } else {
+        await storePromise;
+        showSuccess(`Selected Task Title "${targetName}" from Task Titles sheet.`);
+      }
+    } finally {
+      setIsSavingTaskTitle(false);
+    }
+  };
+
+  const parseNonNegativeAmount = (raw: string): number | undefined => {
+    const cleaned = raw.replace(/[₹,\s]/g, '').trim();
+    if (!cleaned) return undefined;
+    const num = Number(cleaned);
+    return Number.isFinite(num) && num >= 0 ? num : undefined;
+  };
 
   const resetTaskForm = () => {
     setEditingTaskId(null);
     setTaskTitle('');
-    setTaskAssignee('');
+    setTaskSite('');
+    setTaskAssignees([]);
+    setTaskAssigneePickerOpen(false);
+    setTaskAssigneeSearch('');
     setTaskPriority('Medium');
     setTaskStatus('Pending');
     setTaskDueDate(getTodayIso());
+    setTaskSalary('');
+    setTaskExpenses('');
     setTaskNotes('');
     setTaskReplyNote('');
   };
@@ -767,7 +1034,18 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
   const handleSaveTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!taskTitle.trim()) {
-      showError('Please enter a task title.');
+      showError('Please select or add a task title.');
+      return;
+    }
+
+    const parsedSalary = parseNonNegativeAmount(taskSalary);
+    const parsedExpenses = parseNonNegativeAmount(taskExpenses);
+    if (taskSalary.trim() && parsedSalary === undefined) {
+      showError('Please enter a valid non-negative salary amount.');
+      return;
+    }
+    if (taskExpenses.trim() && parsedExpenses === undefined) {
+      showError('Please enter a valid non-negative expenses amount.');
       return;
     }
 
@@ -781,10 +1059,13 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
           ...(existingTask || { id: editingTaskId, createdAt: nowIso }),
           id: editingTaskId,
           title: taskTitle.trim(),
-          assignee: taskAssignee.trim() || 'Unassigned',
+          site: taskSite.trim() || undefined,
+          assignee: formatAssignees(taskAssignees),
           priority: taskPriority,
           status: taskStatus,
           dueDate: taskDueDate || getTodayIso(),
+          salary: parsedSalary,
+          expenses: parsedExpenses,
           notes: taskNotes.trim(),
           replyNote: taskReplyNote.trim(),
           createdAt: existingTask?.createdAt || nowIso,
@@ -819,10 +1100,13 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
       const newTask: TaskItem = {
         id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         title: taskTitle.trim(),
-        assignee: taskAssignee.trim() || 'Unassigned',
+        ...(taskSite.trim() ? { site: taskSite.trim() } : {}),
+        assignee: formatAssignees(taskAssignees),
         priority: taskPriority,
         status: taskStatus,
         dueDate: taskDueDate || getTodayIso(),
+        ...(parsedSalary !== undefined ? { salary: parsedSalary } : {}),
+        ...(parsedExpenses !== undefined ? { expenses: parsedExpenses } : {}),
         notes: taskNotes.trim(),
         replyNote: taskReplyNote.trim(),
         createdAt: nowIso
@@ -857,13 +1141,78 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
   const handleEditTask = (t: TaskItem) => {
     setEditingTaskId(t.id);
     setTaskTitle(t.title);
-    setTaskAssignee(t.assignee === 'Unassigned' ? '' : t.assignee);
+    setTaskSite(t.site || '');
+    setTaskAssignees(parseAssignees(t.assignee));
+    setTaskAssigneePickerOpen(false);
+    setTaskAssigneeSearch('');
     setTaskPriority(t.priority);
     setTaskStatus(t.status);
     setTaskDueDate(t.dueDate || getTodayIso());
+    setTaskSalary(t.salary !== undefined ? String(t.salary) : '');
+    setTaskExpenses(t.expenses !== undefined ? String(t.expenses) : '');
     setTaskNotes(t.notes || '');
     setTaskReplyNote(t.replyNote || '');
     setActiveSubTab('create_task');
+  };
+
+  const handleOpenCostModal = (task: TaskItem) => {
+    setCostModalTask(task);
+    setCostModalSalary(task.salary !== undefined ? String(task.salary) : '');
+    setCostModalExpenses(task.expenses !== undefined ? String(task.expenses) : '');
+  };
+
+  const handleSaveTaskCost = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!costModalTask) return;
+    const parsedSalary = parseNonNegativeAmount(costModalSalary);
+    const parsedExpenses = parseNonNegativeAmount(costModalExpenses);
+    if (costModalSalary.trim() && parsedSalary === undefined) {
+      showError('Please enter a valid non-negative salary amount.');
+      return;
+    }
+    if (costModalExpenses.trim() && parsedExpenses === undefined) {
+      showError('Please enter a valid non-negative expenses amount.');
+      return;
+    }
+
+    setIsSavingTaskCost(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const updatedTask: TaskItem = {
+        ...costModalTask,
+        salary: parsedSalary,
+        expenses: parsedExpenses,
+        updatedAt: nowIso
+      };
+      const localExists = (store.tasks || []).some(t => t.id === costModalTask.id);
+      const nextStoreTasks = localExists
+        ? (store.tasks || []).map(t => (t.id === costModalTask.id ? updatedTask : t))
+        : [updatedTask, ...(store.tasks || [])];
+      setGoogleTasks(prev =>
+        prev.some(t => t.id === updatedTask.id)
+          ? prev.map(t => (t.id === updatedTask.id ? updatedTask : t))
+          : [updatedTask, ...prev]
+      );
+      if (editingTaskId === costModalTask.id) {
+        setTaskSalary(parsedSalary !== undefined ? String(parsedSalary) : '');
+        setTaskExpenses(parsedExpenses !== undefined ? String(parsedExpenses) : '');
+      }
+      const targetTitle = costModalTask.title;
+      setCostModalTask(null);
+      setCostModalSalary('');
+      setCostModalExpenses('');
+      const [, sheetRes] = await Promise.all([
+        Promise.resolve(onUpdateStore({ ...store, tasks: nextStoreTasks }, { skipAutoSync: true })),
+        persistTaskToGoogleSheet(updatedTask, 'update')
+      ]);
+      showSuccess(
+        sheetRes.synced
+          ? `Saved salary & expenses for "${targetTitle}" to Task Management sheet.`
+          : `Saved salary & expenses for "${targetTitle}" locally.`
+      );
+    } finally {
+      setIsSavingTaskCost(false);
+    }
   };
 
   const handleChangeTaskStatus = async (task: TaskItem, nextStatus: TaskStatus) => {
@@ -871,6 +1220,8 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
     if (nextStatus === 'Completed') {
       setCompletingTask(task);
       setCompletingReplyNote(task.replyNote || '');
+      setCompletingSalary(task.salary !== undefined ? String(task.salary) : '');
+      setCompletingExpenses(task.expenses !== undefined ? String(task.expenses) : '');
       return;
     }
     const updatedTask: TaskItem = {
@@ -901,11 +1252,23 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
   const handleConfirmCompleteTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!completingTask) return;
+    const parsedSalary = parseNonNegativeAmount(completingSalary);
+    const parsedExpenses = parseNonNegativeAmount(completingExpenses);
+    if (completingSalary.trim() && parsedSalary === undefined) {
+      showError('Please enter a valid non-negative salary amount.');
+      return;
+    }
+    if (completingExpenses.trim() && parsedExpenses === undefined) {
+      showError('Please enter a valid non-negative expenses amount.');
+      return;
+    }
     const nowIso = new Date().toISOString();
     const cleanedReply = completingReplyNote.trim();
     const updatedTask: TaskItem = {
       ...completingTask,
       status: 'Completed' as TaskStatus,
+      salary: parsedSalary,
+      expenses: parsedExpenses,
       replyNote: cleanedReply,
       updatedAt: nowIso
     };
@@ -920,11 +1283,15 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
     );
     if (editingTaskId === completingTask.id) {
       setTaskStatus('Completed');
+      setTaskSalary(parsedSalary !== undefined ? String(parsedSalary) : '');
+      setTaskExpenses(parsedExpenses !== undefined ? String(parsedExpenses) : '');
       setTaskReplyNote(cleanedReply);
     }
     const completedTitle = completingTask.title;
     setCompletingTask(null);
     setCompletingReplyNote('');
+    setCompletingSalary('');
+    setCompletingExpenses('');
     const [, sheetRes] = await Promise.all([
       Promise.resolve(onUpdateStore({ ...store, tasks: nextStoreTasks }, { skipAutoSync: true })),
       persistTaskToGoogleSheet(updatedTask, 'update')
@@ -1006,6 +1373,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
       if (!q) return true;
       return (
         t.title.toLowerCase().includes(q) ||
+        (t.site || '').toLowerCase().includes(q) ||
         t.assignee.toLowerCase().includes(q) ||
         (t.notes || '').toLowerCase().includes(q) ||
         (t.replyNote || '').toLowerCase().includes(q)
@@ -1013,13 +1381,26 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
     });
   }, [tasks, taskSearch, taskStatusFilter, taskPriorityFilter]);
 
+  const filteredTaskCostTotals = useMemo(() => {
+    let salary = 0;
+    let expenses = 0;
+    for (const t of filteredTasks) {
+      if (typeof t.salary === 'number' && Number.isFinite(t.salary)) salary += t.salary;
+      if (typeof t.expenses === 'number' && Number.isFinite(t.expenses)) expenses += t.expenses;
+    }
+    return { salary, expenses, total: salary + expenses };
+  }, [filteredTasks]);
+
   // ==================== 2. CREATE JOB WORK STATE & HANDLERS ====================
   const [editingJobId, setEditingJobId] = useState<string | null>(null);
   const [linkedTaskId, setLinkedTaskId] = useState<string | null>(null);
   const [jwDate, setJwDate] = useState(getTodayIso);
   const [jwSite, setJwSite] = useState('');
   const [jwJobType, setJwJobType] = useState('');
-  const [jwWorker, setJwWorker] = useState('');
+  const [jwWorkers, setJwWorkers] = useState<string[]>([]);
+  const [jwWorkerPickerOpen, setJwWorkerPickerOpen] = useState(false);
+  const [jwWorkerSearch, setJwWorkerSearch] = useState('');
+  const jwWorkerPickerRef = useRef<HTMLDivElement | null>(null);
   const [jwMonitoringStaff, setJwMonitoringStaff] = useState('');
   const [jwAccountingStaff, setJwAccountingStaff] = useState('');
   const [jwMaterialId, setJwMaterialId] = useState('');
@@ -1036,6 +1417,81 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
 
   const [jwSearch, setJwSearch] = useState('');
   const [jwStatusFilter, setJwStatusFilter] = useState<'ALL' | 'Completed' | 'In Progress' | 'Verified'>('ALL');
+  const [jwStartDate, setJwStartDate] = useState('');
+  const [jwEndDate, setJwEndDate] = useState('');
+  const [jwWorkerFilter, setJwWorkerFilter] = useState('ALL');
+  const [jwLedgerView, setJwLedgerView] = useState<'entries' | 'worker_labour'>('entries');
+
+  useEffect(() => {
+    if (!jwWorkerPickerOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        jwWorkerPickerRef.current &&
+        !jwWorkerPickerRef.current.contains(event.target as Node)
+      ) {
+        setJwWorkerPickerOpen(false);
+        setJwWorkerSearch('');
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setJwWorkerPickerOpen(false);
+        setJwWorkerSearch('');
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [jwWorkerPickerOpen]);
+
+  const toggleJwWorker = (name: string) => {
+    const clean = name.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    setJwWorkers(prev =>
+      prev.some(item => item.toLowerCase() === key)
+        ? prev.filter(item => item.toLowerCase() !== key)
+        : [...prev, clean]
+    );
+  };
+
+  const legacySelectedJwWorkers = useMemo(
+    () =>
+      jwWorkers.filter(
+        w => !workerOptions.some(opt => opt.toLowerCase() === w.toLowerCase())
+      ),
+    [jwWorkers, workerOptions]
+  );
+
+  const groupedFilteredJwWorkerOptions = useMemo(() => {
+    const q = jwWorkerSearch.trim().toLowerCase();
+    const match = (w: string) => !q || w.toLowerCase().includes(q);
+    return {
+      legacy: legacySelectedJwWorkers.filter(match),
+      tappers: tapperWorkerOptions.filter(match),
+      office: officeOnlyWorkerOptions.filter(match),
+      supervisors: supervisorOnlyWorkerOptions.filter(match)
+    };
+  }, [
+    jwWorkerSearch,
+    legacySelectedJwWorkers,
+    tapperWorkerOptions,
+    officeOnlyWorkerOptions,
+    supervisorOnlyWorkerOptions
+  ]);
+
+  const allFilteredJwWorkerFlat = useMemo(
+    () => [
+      ...groupedFilteredJwWorkerOptions.legacy,
+      ...groupedFilteredJwWorkerOptions.tappers,
+      ...groupedFilteredJwWorkerOptions.office,
+      ...groupedFilteredJwWorkerOptions.supervisors
+    ],
+    [groupedFilteredJwWorkerOptions]
+  );
 
   const [showAddJobType, setShowAddJobType] = useState(false);
   const [newJobTypeName, setNewJobTypeName] = useState('');
@@ -1211,7 +1667,9 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
     setJwDate(getTodayIso());
     setJwSite('');
     setJwJobType('');
-    setJwWorker('');
+    setJwWorkers([]);
+    setJwWorkerPickerOpen(false);
+    setJwWorkerSearch('');
     setJwMonitoringStaff('');
     setJwAccountingStaff('');
     setJwMaterialId('');
@@ -1267,8 +1725,8 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
 
   const handleSaveJobWork = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!jwSite.trim() || !jwWorker.trim() || !jwJobType.trim() || !jwDate) {
-      showError('Date, Job Type, Site // Block, and Worker are required for Job Work.');
+    if (!jwSite.trim() || jwWorkers.length === 0 || !jwJobType.trim() || !jwDate) {
+      showError('Date, Job Type, Site // Block, and at least one Worker are required for Job Work.');
       return;
     }
 
@@ -1292,7 +1750,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
           isoDate: jwDate,
           site: jwSite.trim(),
           jobType: jwJobType.trim() || 'Job Work',
-          worker: jwWorker.trim(),
+          worker: formatWorkerNames(jwWorkers),
           monitoringStaff: jwMonitoringStaff.trim() || undefined,
           accountingStaff: jwAccountingStaff.trim() || undefined,
           materialUsed: matName,
@@ -1366,7 +1824,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
         isoDate: jwDate,
         site: jwSite.trim(),
         jobType: jwJobType.trim() || 'Job Work',
-        worker: jwWorker.trim(),
+        worker: formatWorkerNames(jwWorkers),
         monitoringStaff: jwMonitoringStaff.trim() || undefined,
         accountingStaff: jwAccountingStaff.trim() || undefined,
         materialUsed: matName,
@@ -1477,7 +1935,9 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
     setJwDate(r.isoDate || getTodayIso());
     setJwSite(r.site || '');
     setJwJobType(r.jobType || 'Job Work');
-    setJwWorker(r.worker || '');
+    setJwWorkers(parseWorkerNames(r.worker));
+    setJwWorkerPickerOpen(false);
+    setJwWorkerSearch('');
     setJwMonitoringStaff(r.monitoringStaff || '');
     setJwAccountingStaff(r.accountingStaff || '');
     const matchedMat = materials.find(
@@ -1545,12 +2005,32 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
     showSuccess('Job work entry removed.');
   };
 
+  const jwLedgerWorkerOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    mergedJobWorkRecords.forEach(r => {
+      parseWorkerNames(r.worker).forEach(w => {
+        const key = w.toLowerCase();
+        if (!map.has(key)) map.set(key, w);
+      });
+    });
+    return Array.from(map.values()).sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: 'base' })
+    );
+  }, [mergedJobWorkRecords]);
+
   const filteredJobWorks = useMemo(() => {
     const q = jwSearch.trim().toLowerCase();
+    const wFilter = jwWorkerFilter.trim().toLowerCase();
     return [...mergedJobWorkRecords]
       .sort((a, b) => (b.isoDate || '').localeCompare(a.isoDate || ''))
       .filter(r => {
         if (jwStatusFilter !== 'ALL' && r.status !== jwStatusFilter) return false;
+        if (jwStartDate && (!r.isoDate || r.isoDate < jwStartDate)) return false;
+        if (jwEndDate && (!r.isoDate || r.isoDate > jwEndDate)) return false;
+        if (wFilter && wFilter !== 'all') {
+          const workers = parseWorkerNames(r.worker);
+          if (!workers.some(w => w.toLowerCase() === wFilter)) return false;
+        }
         if (!q) return true;
         return (
           (r.site || '').toLowerCase().includes(q) ||
@@ -1562,7 +2042,109 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
           (r.remarks || '').toLowerCase().includes(q)
         );
       });
-  }, [mergedJobWorkRecords, jwSearch, jwStatusFilter]);
+  }, [mergedJobWorkRecords, jwSearch, jwStatusFilter, jwStartDate, jwEndDate, jwWorkerFilter]);
+
+  const jwAllSplitRows = useMemo(
+    () => buildWorkerLabourSplits(filteredJobWorks),
+    [filteredJobWorks]
+  );
+
+  const jwVisibleSplitRows = useMemo(() => {
+    const wFilter = jwWorkerFilter.trim().toLowerCase();
+    if (!wFilter || wFilter === 'all') return jwAllSplitRows;
+    return jwAllSplitRows.filter(row => row.worker.toLowerCase() === wFilter);
+  }, [jwAllSplitRows, jwWorkerFilter]);
+
+  const jwWorkerSummaries = useMemo(
+    () => summarizeByWorker(jwAllSplitRows, jwWorkerFilter),
+    [jwAllSplitRows, jwWorkerFilter]
+  );
+
+  const jwDateGroups = useMemo(
+    () => groupSplitsByDate(jwVisibleSplitRows, false),
+    [jwVisibleSplitRows]
+  );
+
+  const jwTotalLaborShare = useMemo(
+    () =>
+      jwVisibleSplitRows.reduce((paise, r) => paise + Math.round(r.allocatedLaborCost * 100), 0) /
+      100,
+    [jwVisibleSplitRows]
+  );
+
+  const jwTotalMaterialCost = useMemo(
+    () =>
+      jwVisibleSplitRows.reduce(
+        (paise, r) => paise + Math.round(r.allocatedMaterialCost * 100),
+        0
+      ) / 100,
+    [jwVisibleSplitRows]
+  );
+
+  const jwTotalOtherExp = useMemo(
+    () =>
+      jwVisibleSplitRows.reduce(
+        (paise, r) => paise + Math.round(r.allocatedOtherExp * 100),
+        0
+      ) / 100,
+    [jwVisibleSplitRows]
+  );
+
+  const jwTotalExpense = useMemo(
+    () =>
+      jwVisibleSplitRows.reduce(
+        (paise, r) => paise + Math.round(r.allocatedTotalExpense * 100),
+        0
+      ) / 100,
+    [jwVisibleSplitRows]
+  );
+
+  const jwEntriesTotals = useMemo(() => {
+    let matQty = 0;
+    let matCost = 0;
+    let labor = 0;
+    let other = 0;
+    let total = 0;
+    for (const r of filteredJobWorks) {
+      matQty += r.materialQty || 0;
+      matCost += Math.round((r.materialCost || 0) * 100);
+      labor += Math.round((r.laborCost || 0) * 100);
+      other += Math.round((r.otherExp || 0) * 100);
+      const rowTotal =
+        r.totalAmount > 0 ? r.totalAmount : (r.materialCost || 0) + (r.laborCost || 0) + (r.otherExp || 0);
+      total += Math.round(rowTotal * 100);
+    }
+    return {
+      matQty: Math.round(matQty * 100) / 100,
+      matCost: matCost / 100,
+      labor: labor / 100,
+      other: other / 100,
+      total: total / 100
+    };
+  }, [filteredJobWorks]);
+
+  const handleExportJobWorkPdf = () => {
+    if (jwVisibleSplitRows.length === 0) {
+      showError('No job work records available to export for the selected filters.');
+      return;
+    }
+    const pdfDateGroups = groupSplitsByDate(jwVisibleSplitRows, true);
+    exportJobWorkLabourPdf({
+      workerSummaries: jwWorkerSummaries,
+      dateGroups: pdfDateGroups,
+      startDate: jwStartDate || undefined,
+      endDate: jwEndDate || undefined,
+      workerFilter: jwWorkerFilter,
+      statusFilter: jwStatusFilter,
+      searchQuery: jwSearch,
+      totalUniqueJobs: filteredJobWorks.length,
+      totalMaterialCost: jwTotalMaterialCost,
+      totalOtherExp: jwTotalOtherExp,
+      totalLaborCharges: jwTotalLaborShare,
+      totalExpense: jwTotalExpense
+    });
+    showSuccess('Exported date-wise Job Work expense report PDF.');
+  };
 
   // ==================== 3. MATERIALS STATE & HANDLERS ====================
   const [editingMaterialId, setEditingMaterialId] = useState<string | null>(null);
@@ -2163,10 +2745,14 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
       exportToCSV(
         filteredTasks.map(t => ({
           'Task Title': t.title,
+          'Place of Work': t.site || '',
           'Assigned To': t.assignee,
           Priority: t.priority,
           Status: t.status,
           'Due Date': formatDDMMYY(t.dueDate),
+          'Salary (INR)': t.salary ?? 0,
+          'Expenses (INR)': t.expenses ?? 0,
+          'Total Cost (INR)': (t.salary ?? 0) + (t.expenses ?? 0),
           Notes: t.notes || '',
           'Reply Note': t.replyNote || ''
         })),
@@ -2176,25 +2762,58 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
     }
 
     if (activeSubTab === 'create_job_work') {
+      if (jwLedgerView === 'worker_labour') {
+        exportToCSV(
+          jwVisibleSplitRows.map(row => ({
+            Date: row.displayDate,
+            Worker: row.worker,
+            'Site // Block': row.site,
+            'Job Type': row.jobType,
+            'Job Total Qty': row.totalUnitsDone,
+            'Split Qty': row.splitUnitsDone,
+            Unit: row.unitType,
+            'Material Used': row.materialUsed || '',
+            'Job Material Qty': row.materialQty,
+            'Split Material Qty': row.splitMaterialQty,
+            'Material Cost Share (INR)': row.allocatedMaterialCost,
+            'Workers Count': row.totalWorkers,
+            'Split Ratio': `1/${row.totalWorkers}`,
+            'Job Total Labour (INR)': row.totalLaborCost,
+            'Worker Labour Share (INR)': row.allocatedLaborCost,
+            'Other Exp Share (INR)': row.allocatedOtherExp,
+            'Total Expense Share (INR)': row.allocatedTotalExpense,
+            Status: row.status
+          })),
+          `job_work_worker_expenses_${getTodayIso()}.csv`
+        );
+        return;
+      }
       exportToCSV(
-        filteredJobWorks.map(j => ({
-          Date: j.date || formatDDMMYY(j.isoDate),
-          'Site // Block': j.site,
-          'Job Type': j.jobType,
-          Worker: j.worker,
-          'Monitoring Staff': j.monitoringStaff || '',
-          'Accounting Staff': j.accountingStaff || '',
-          'Material Used': j.materialUsed || '',
-          'Material Qty': j.materialQty || 0,
-          'Material Cost (INR)': j.materialCost || 0,
-          'Units Done': j.unitsDone || 0,
-          'Unit Type': j.unitType || '',
-          'Labour Cost (INR)': j.laborCost || 0,
-          'Other Exp (INR)': j.otherExp || 0,
-          'Total Amount (INR)': j.totalAmount || 0,
-          Status: j.status,
-          Remarks: j.remarks || ''
-        })),
+        filteredJobWorks.map(j => {
+          const workers = parseWorkerNames(j.worker);
+          const count = Math.max(1, workers.length);
+          const splitShare = splitAmountEqually(j.laborCost || 0, count)[0] ?? 0;
+          return {
+            Date: j.date || formatDDMMYY(j.isoDate),
+            'Site // Block': j.site,
+            'Job Type': j.jobType,
+            Worker: j.worker,
+            'Workers Count': count,
+            'Monitoring Staff': j.monitoringStaff || '',
+            'Accounting Staff': j.accountingStaff || '',
+            'Material Used': j.materialUsed || '',
+            'Material Qty': j.materialQty || 0,
+            'Material Cost (INR)': j.materialCost || 0,
+            'Units Done': j.unitsDone || 0,
+            'Unit Type': j.unitType || '',
+            'Labour Cost (INR)': j.laborCost || 0,
+            'Labour / Worker (INR)': splitShare,
+            'Other Exp (INR)': j.otherExp || 0,
+            'Total Amount (INR)': j.totalAmount || 0,
+            Status: j.status,
+            Remarks: j.remarks || ''
+          };
+        }),
         `job_works_ledger_${getTodayIso()}.csv`
       );
       return;
@@ -2496,22 +3115,163 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
               )}
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Task Title *</label>
-              <input
-                type="text"
-                required
-                value={taskTitle}
-                onChange={e => setTaskTitle(e.target.value)}
-                placeholder="e.g. Pre-monsoon rainguard fixing"
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-2">
               <div>
                 <div className="flex items-center justify-between gap-2 mb-1">
-                  <label className="block text-xs font-semibold text-slate-700">Assign To</label>
+                  <label className="block text-xs font-semibold text-slate-700">Task Title *</label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void refreshMasterLists()}
+                      disabled={isLoadingMasters}
+                      className="text-[11px] font-medium text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 whitespace-nowrap"
+                      title="Reload task titles from Task Titles page in Google Sheet"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isLoadingMasters ? 'animate-spin text-blue-600' : ''}`} />
+                      <span>Reload</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAddTaskTitle(prev => !prev);
+                        setNewTaskTitleName('');
+                      }}
+                      className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 inline-flex items-center gap-0.5 whitespace-nowrap"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>{showAddTaskTitle ? 'Close' : 'Add New'}</span>
+                    </button>
+                  </div>
+                </div>
+                <select
+                  value={taskTitle}
+                  onChange={e => setTaskTitle(e.target.value)}
+                  required
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                >
+                  <option value="">
+                    {isLoadingMasters && taskTitleOptions.length === 0
+                      ? 'Loading task titles from Google Sheet...'
+                      : taskTitleOptions.length > 0
+                      ? `Select task title (${taskTitleOptions.length})`
+                      : 'No task titles yet — click Add New'}
+                  </option>
+                  {taskTitle &&
+                    !taskTitleOptions.some(t => t.toLowerCase() === taskTitle.trim().toLowerCase()) && (
+                      <option value={taskTitle}>{taskTitle}</option>
+                    )}
+                  {taskTitleOptions.map(title => (
+                    <option key={title} value={title}>
+                      {title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {showAddTaskTitle && (
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+                  <div className="text-[11px] font-semibold text-slate-700">
+                    Add New Task Title (Saves to Task Titles page)
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={newTaskTitleName}
+                      onChange={e => setNewTaskTitleName(e.target.value)}
+                      placeholder="e.g. Pre-monsoon rainguard fixing..."
+                      autoFocus
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleAddNewTaskTitle();
+                        } else if (e.key === 'Escape') {
+                          setShowAddTaskTitle(false);
+                          setNewTaskTitleName('');
+                        }
+                      }}
+                      className="flex-1 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={isSavingTaskTitle}
+                      onClick={() => void handleAddNewTaskTitle()}
+                      className="px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+                    >
+                      {isSavingTaskTitle ? 'Saving...' : 'Add'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAddTaskTitle(false);
+                        setNewTaskTitleName('');
+                      }}
+                      className="px-2.5 py-1.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-xs font-medium text-slate-600 whitespace-nowrap shrink-0"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-semibold text-slate-700">Place of Work</label>
+                <button
+                  type="button"
+                  onClick={() => void refreshMasterLists()}
+                  disabled={isLoadingMasters}
+                  className="text-[11px] font-medium text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 whitespace-nowrap"
+                  title="Reload site names from Site page in Google Sheet"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isLoadingMasters ? 'animate-spin text-blue-600' : ''}`} />
+                  <span>Reload</span>
+                </button>
+              </div>
+              <select
+                value={taskSite}
+                onChange={e => setTaskSite(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+              >
+                <option value="">
+                  {isLoadingMasters && sitePageOptions.length === 0
+                    ? 'Loading sites from Google Sheet...'
+                    : sitePageOptions.length > 0
+                    ? `Select place of work (${sitePageOptions.length})`
+                    : 'No sites found in Site sheet'}
+                </option>
+                {taskSite &&
+                  !sitePageOptions.some(s => s.toLowerCase() === taskSite.trim().toLowerCase()) && (
+                    <option value={taskSite}>{taskSite}</option>
+                  )}
+                {sitePageOptions.map(s => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div ref={taskAssigneePickerRef} className="space-y-1.5 relative">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Assign To
+                  {taskAssignees.length > 0 && (
+                    <span className="ml-1.5 font-medium text-blue-700">
+                      ({taskAssignees.length} selected)
+                    </span>
+                  )}
+                </label>
+                <div className="flex items-center gap-2">
+                  {taskAssignees.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setTaskAssignees([])}
+                      className="text-[11px] font-medium text-rose-600 hover:text-rose-700 whitespace-nowrap"
+                    >
+                      Clear
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void refreshMasterLists()}
@@ -2523,48 +3283,174 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                     <span>Reload</span>
                   </button>
                 </div>
-                <select
-                  value={taskAssignee}
-                  onChange={e => setTaskAssignee(e.target.value)}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
-                >
-                  <option value="">
-                    {isLoadingMasters && officeEmployeeOptions.length === 0
-                      ? 'Loading Office employees...'
-                      : officeEmployeeOptions.length > 0
-                      ? `Select employee (${officeEmployeeOptions.length})`
-                      : 'No employees in Office sheet'}
-                  </option>
-                  {taskAssignee &&
-                    taskAssignee !== 'Unassigned' &&
-                    !officeEmployeeOptions.some(n => n.toLowerCase() === taskAssignee.toLowerCase()) && (
-                      <option value={taskAssignee}>{taskAssignee}</option>
-                    )}
-                  {officeEmployeeOptions.map(name => (
-                    <option key={name} value={name}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setTaskAssigneePickerOpen(prev => !prev)}
+                aria-expanded={taskAssigneePickerOpen}
+                aria-haspopup="listbox"
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg hover:border-slate-300 focus:outline-none focus:border-blue-500 flex items-center justify-between gap-2 text-left"
+              >
+                <span className={taskAssignees.length > 0 ? 'text-slate-900 font-medium truncate' : 'text-slate-500 truncate'}>
+                  {isLoadingMasters && availableAssigneeOptions.length === 0
+                    ? 'Loading Office employees...'
+                    : taskAssignees.length > 0
+                    ? `${taskAssignees.length} employee${taskAssignees.length === 1 ? '' : 's'} assigned — click to add/edit`
+                    : availableAssigneeOptions.length > 0
+                    ? `Select employees (${availableAssigneeOptions.length})`
+                    : 'No employees in Office sheet'}
+                </span>
+                <ChevronDown
+                  className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${
+                    taskAssigneePickerOpen ? 'rotate-180 text-blue-600' : ''
+                  }`}
+                />
+              </button>
+
+              {taskAssignees.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {taskAssignees.map(name => (
+                    <span
+                      key={name}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-800"
+                    >
+                      <span>{name}</span>
+                      <button
+                        type="button"
+                        onClick={() => toggleTaskAssignee(name)}
+                        className="text-slate-400 hover:text-rose-600"
+                        aria-label={`Remove ${name}`}
+                        title={`Remove ${name}`}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {taskAssigneePickerOpen && (
+                <div className="mt-1 rounded-lg border border-slate-200 bg-white shadow-sm overflow-hidden">
+                  {availableAssigneeOptions.length > 6 && (
+                    <div className="p-2 border-b border-slate-100">
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={taskAssigneeSearch}
+                          onChange={e => setTaskAssigneeSearch(e.target.value)}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                            }
+                          }}
+                          placeholder="Search employees..."
+                          autoFocus
+                          className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-500"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="max-h-44 overflow-y-auto divide-y divide-slate-50" role="listbox" aria-multiselectable="true">
+                    {filteredAssigneeOptions.length === 0 ? (
+                      <div className="px-3 py-3 text-[11px] text-slate-500 text-center">
+                        {availableAssigneeOptions.length === 0
+                          ? 'No employees loaded from Office sheet yet.'
+                          : 'No matching employees.'}
+                      </div>
+                    ) : (
+                      filteredAssigneeOptions.map(name => {
+                        const checked = taskAssignees.some(
+                          item => item.toLowerCase() === name.toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={name}
+                            type="button"
+                            role="option"
+                            aria-selected={checked}
+                            onClick={() => toggleTaskAssignee(name)}
+                            className={`w-full px-3 py-2 text-xs flex items-center gap-2 text-left transition-colors ${
+                              checked
+                                ? 'bg-blue-50/70 text-blue-900 font-semibold'
+                                : 'text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            <span
+                              className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                                checked
+                                  ? 'bg-blue-600 border-blue-600 text-white'
+                                  : 'bg-white border-slate-300'
+                              }`}
+                            >
+                              {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                            </span>
+                            <span className="truncate">{name}</span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="px-3 py-2 border-t border-slate-100 bg-slate-50 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-3">
+                      {filteredAssigneeOptions.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextMap = new Map<string, string>();
+                            taskAssignees.forEach(n => nextMap.set(n.toLowerCase(), n));
+                            filteredAssigneeOptions.forEach(n => nextMap.set(n.toLowerCase(), n));
+                            setTaskAssignees(Array.from(nextMap.values()));
+                          }}
+                          className="text-[11px] font-medium text-blue-600 hover:text-blue-700"
+                        >
+                          Select all
+                        </button>
+                      )}
+                      {taskAssignees.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setTaskAssignees([])}
+                          className="text-[11px] font-medium text-slate-600 hover:text-slate-900"
+                        >
+                          Clear all
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTaskAssigneePickerOpen(false);
+                        setTaskAssigneeSearch('');
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold"
+                    >
+                      Done
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Due Date</label>
                 <input
                   type="date"
                   value={taskDueDate}
                   onChange={e => setTaskDueDate(e.target.value)}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                  className="w-full px-2 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
                 />
               </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Priority</label>
                 <select
                   value={taskPriority}
                   onChange={e => setTaskPriority(e.target.value as TaskPriority)}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                  className="w-full px-2 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
                 >
                   <option value="Low">Low</option>
                   <option value="Medium">Medium</option>
@@ -2577,13 +3463,56 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                 <select
                   value={taskStatus}
                   onChange={e => setTaskStatus(e.target.value as TaskStatus)}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                  className="w-full px-2 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
                 >
                   <option value="Pending">Pending</option>
                   <option value="In Progress">In Progress</option>
                   <option value="Completed">Completed</option>
                 </select>
               </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Salary (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={taskSalary}
+                    onChange={e => setTaskSalary(e.target.value)}
+                    placeholder="0"
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Expenses (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={taskExpenses}
+                    onChange={e => setTaskExpenses(e.target.value)}
+                    placeholder="0"
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                  />
+                </div>
+              </div>
+              {((parseNonNegativeAmount(taskSalary) || 0) + (parseNonNegativeAmount(taskExpenses) || 0)) > 0 && (
+                <div className="text-[11px] font-semibold text-slate-600 tabular-nums flex items-center justify-between px-2.5 py-1 rounded-md bg-slate-50 border border-slate-200">
+                  <span>Task Total Cost</span>
+                  <span className="text-slate-900">
+                    {formatCurrency(
+                      (parseNonNegativeAmount(taskSalary) || 0) + (parseNonNegativeAmount(taskExpenses) || 0)
+                    )}
+                  </span>
+                </div>
+              )}
             </div>
 
             <MalayalamTextarea
@@ -2642,6 +3571,11 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                 <h3 className="text-sm font-bold text-slate-900">Estate Task Queue</h3>
                 <p className="text-xs text-slate-500 tabular-nums">
                   Showing {filteredTasks.length} of {tasks.length} tasks
+                  {filteredTaskCostTotals.total > 0 && (
+                    <span className="ml-2 text-slate-700 font-medium">
+                      · Salary {formatCurrency(filteredTaskCostTotals.salary)} · Exp {formatCurrency(filteredTaskCostTotals.expenses)} · Total {formatCurrency(filteredTaskCostTotals.total)}
+                    </span>
+                  )}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -2685,6 +3619,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                   <tr>
                     <th className="py-3 px-4">Task &amp; Details</th>
                     <th className="py-3 px-3">Assigned To</th>
+                    <th className="py-3 px-3 whitespace-nowrap">Salary / Exp</th>
                     <th className="py-3 px-3 whitespace-nowrap">Due Date</th>
                     <th className="py-3 px-3">Priority</th>
                     <th className="py-3 px-3">Status</th>
@@ -2694,7 +3629,7 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                 <tbody className="divide-y divide-slate-100">
                   {filteredTasks.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-12 px-4 text-center text-slate-500">
+                      <td colSpan={7} className="py-12 px-4 text-center text-slate-500">
                         {tasks.length === 0
                           ? 'No tasks created yet. Use the form on the left to create your first estate task.'
                           : 'No tasks match your current filters.'}
@@ -2705,6 +3640,12 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                       <tr key={t.id} className="hover:bg-slate-50 transition-colors">
                         <td className="py-3 px-4">
                           <div className="font-semibold text-slate-900">{t.title}</div>
+                          {t.site && (
+                            <div className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                              <MapPin className="w-3 h-3 shrink-0" />
+                              <span>{t.site}</span>
+                            </div>
+                          )}
                           {t.notes && (
                             <div className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">{t.notes}</div>
                           )}
@@ -2765,7 +3706,61 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                           )}
                         </td>
                         <td className="py-3 px-3 font-medium text-slate-900">
-                          {t.assignee || 'Unassigned'}
+                          {(() => {
+                            const list = parseAssignees(t.assignee);
+                            if (list.length === 0) {
+                              return <span className="text-slate-400">Unassigned</span>;
+                            }
+                            if (list.length === 1) {
+                              return list[0];
+                            }
+                            return (
+                              <div className="flex flex-col gap-0.5">
+                                {list.map(name => (
+                                  <span key={name} className="leading-snug">
+                                    {name}
+                                  </span>
+                                ))}
+                              </div>
+                            );
+                          })()}
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap tabular-nums">
+                          {(() => {
+                            const hasSalary = typeof t.salary === 'number' && t.salary > 0;
+                            const hasExp = typeof t.expenses === 'number' && t.expenses > 0;
+                            if (!hasSalary && !hasExp) {
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenCostModal(t)}
+                                  className="text-[11px] font-medium text-blue-600 hover:text-blue-700 hover:underline inline-flex items-center gap-0.5"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                  <span>Add</span>
+                                </button>
+                              );
+                            }
+                            const total = (t.salary || 0) + (t.expenses || 0);
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenCostModal(t)}
+                                className="text-left group"
+                                title="Click to edit salary & expenses"
+                              >
+                                <div className="text-[11px] text-slate-600">
+                                  Sal: <span className="font-medium text-slate-900">{formatCurrency(t.salary || 0)}</span>
+                                </div>
+                                <div className="text-[11px] text-slate-600">
+                                  Exp: <span className="font-medium text-slate-900">{formatCurrency(t.expenses || 0)}</span>
+                                </div>
+                                <div className="text-[11px] font-semibold text-blue-700 group-hover:underline">
+                                  Total: {formatCurrency(total)}
+                                </div>
+                              </button>
+                            );
+                          })()}
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap tabular-nums text-slate-600">
                           {formatDDMMYY(t.dueDate)}
@@ -2818,6 +3813,14 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
+                              onClick={() => handleOpenCostModal(t)}
+                              className="p-1.5 rounded-md text-slate-500 hover:text-blue-700 hover:bg-blue-50"
+                              title="Add / edit salary & expenses"
+                            >
+                              <IndianRupee className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => handleEditTask(t)}
                               className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100"
                               title="Edit task"
@@ -2860,7 +3863,8 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                       Complete Task &amp; Enter Reply Note
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      {completingTask.title} · Assigned to {completingTask.assignee || 'Unassigned'}
+                      {completingTask.title}
+                      {completingTask.site ? ` · ${completingTask.site}` : ''} · Assigned to {completingTask.assignee || 'Unassigned'}
                     </p>
                   </div>
                   <button
@@ -2868,12 +3872,45 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                     onClick={() => {
                       setCompletingTask(null);
                       setCompletingReplyNote('');
+                      setCompletingSalary('');
+                      setCompletingExpenses('');
                     }}
                     className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100"
                     aria-label="Close completion dialog"
                   >
                     <X className="w-4 h-4" />
                   </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Salary (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={completingSalary}
+                      onChange={e => setCompletingSalary(e.target.value)}
+                      placeholder="0"
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600 tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Expenses (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={completingExpenses}
+                      onChange={e => setCompletingExpenses(e.target.value)}
+                      placeholder="0"
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600 tabular-nums"
+                    />
+                  </div>
                 </div>
 
                 <MalayalamTextarea
@@ -2894,6 +3931,8 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                     onClick={() => {
                       setCompletingTask(null);
                       setCompletingReplyNote('');
+                      setCompletingSalary('');
+                      setCompletingExpenses('');
                     }}
                     className="px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
                   >
@@ -2905,6 +3944,108 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                   >
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     <span>Mark Completed</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* Quick Add / Edit Salary & Expenses Modal */}
+          {costModalTask && (
+            <div
+              className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="task-cost-modal-title"
+            >
+              <form
+                onSubmit={handleSaveTaskCost}
+                className="w-full max-w-sm bg-white border border-slate-200 rounded-xl p-5 space-y-4 shadow-lg"
+              >
+                <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                  <div>
+                    <h3 id="task-cost-modal-title" className="text-sm font-bold text-slate-900">
+                      Task Salary &amp; Expenses
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {costModalTask.title}
+                      {costModalTask.site ? ` · ${costModalTask.site}` : ''}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCostModalTask(null);
+                      setCostModalSalary('');
+                      setCostModalExpenses('');
+                    }}
+                    className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+                    aria-label="Close salary and expenses dialog"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Salary (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      autoFocus
+                      value={costModalSalary}
+                      onChange={e => setCostModalSalary(e.target.value)}
+                      placeholder="0"
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Expenses (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={costModalExpenses}
+                      onChange={e => setCostModalExpenses(e.target.value)}
+                      placeholder="0"
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-600">Total Task Cost</span>
+                  <span className="font-bold text-slate-900 tabular-nums">
+                    {formatCurrency(
+                      (parseNonNegativeAmount(costModalSalary) || 0) +
+                        (parseNonNegativeAmount(costModalExpenses) || 0)
+                    )}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCostModalTask(null);
+                      setCostModalSalary('');
+                      setCostModalExpenses('');
+                    }}
+                    className="px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingTaskCost}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
+                  >
+                    <span>{isSavingTaskCost ? 'Saving...' : 'Save Cost'}</span>
                   </button>
                 </div>
               </form>
@@ -3095,65 +4236,198 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                   ))}
                 </select>
               </div>
-              <div>
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <label className="block text-xs font-semibold text-slate-700">Worker / Contractor *</label>
-                  <button
-                    type="button"
-                    onClick={() => void refreshMasterLists()}
-                    disabled={isLoadingMasters}
-                    className="text-[11px] font-medium text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 whitespace-nowrap"
-                    title="Reload workers from Tapper, Office & Supervisor sheets"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${isLoadingMasters ? 'animate-spin text-blue-600' : ''}`} />
-                    <span>Reload</span>
-                  </button>
-                </div>
-                <select
-                  required
-                  value={jwWorker}
-                  onChange={e => setJwWorker(e.target.value)}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
-                >
-                  <option value="">
-                    {isLoadingMasters && workerOptions.length === 0
-                      ? 'Loading Tapper, Office & Supervisor lists...'
-                      : workerOptions.length > 0
-                      ? `Select worker (${workerOptions.length})`
-                      : 'No workers in Tapper, Office or Supervisor sheet'}
-                  </option>
-                  {jwWorker &&
-                    !workerOptions.some(w => w.toLowerCase() === jwWorker.trim().toLowerCase()) && (
-                      <option value={jwWorker}>{jwWorker}</option>
+              <div ref={jwWorkerPickerRef} className="space-y-1.5 relative">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Workers / Contractor *
+                    {jwWorkers.length > 0 && (
+                      <span className="ml-1.5 font-medium text-blue-700">
+                        ({jwWorkers.length})
+                      </span>
                     )}
-                  {tapperWorkerOptions.length > 0 && (
-                    <optgroup label={`Tapper Sheet (${tapperWorkerOptions.length})`}>
-                      {tapperWorkerOptions.map(w => (
-                        <option key={`tap-${w}`} value={w}>
-                          {w}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {officeOnlyWorkerOptions.length > 0 && (
-                    <optgroup label={`Office Sheet (${officeOnlyWorkerOptions.length})`}>
-                      {officeOnlyWorkerOptions.map(w => (
-                        <option key={`off-${w}`} value={w}>
-                          {w}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {supervisorOnlyWorkerOptions.length > 0 && (
-                    <optgroup label={`Supervisor Sheet (${supervisorOnlyWorkerOptions.length})`}>
-                      {supervisorOnlyWorkerOptions.map(w => (
-                        <option key={`sup-${w}`} value={w}>
-                          {w}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                </select>
+                  </label>
+                  <div className="flex items-center gap-2">
+                    {jwWorkers.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setJwWorkers([])}
+                        className="text-[11px] font-medium text-rose-600 hover:text-rose-700 whitespace-nowrap"
+                      >
+                        Clear
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void refreshMasterLists()}
+                      disabled={isLoadingMasters}
+                      className="text-[11px] font-medium text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 whitespace-nowrap"
+                      title="Reload workers from Tapper, Office & Supervisor sheets"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isLoadingMasters ? 'animate-spin text-blue-600' : ''}`} />
+                      <span>Reload</span>
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setJwWorkerPickerOpen(prev => !prev)}
+                  aria-expanded={jwWorkerPickerOpen}
+                  aria-haspopup="listbox"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg hover:border-slate-300 focus:outline-none focus:border-blue-500 flex items-center justify-between gap-2 text-left"
+                >
+                  <span className={jwWorkers.length > 0 ? 'text-slate-900 font-medium truncate' : 'text-slate-500 truncate'}>
+                    {isLoadingMasters && workerOptions.length === 0
+                      ? 'Loading workers...'
+                      : jwWorkers.length > 0
+                      ? `${jwWorkers.length} worker${jwWorkers.length === 1 ? '' : 's'} selected`
+                      : workerOptions.length > 0
+                      ? `Select workers (${workerOptions.length})`
+                      : 'No workers found'}
+                  </span>
+                  <ChevronDown
+                    className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${
+                      jwWorkerPickerOpen ? 'rotate-180 text-blue-600' : ''
+                    }`}
+                  />
+                </button>
+
+                {jwWorkers.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {jwWorkers.map(name => (
+                      <span
+                        key={name}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-800"
+                      >
+                        <span className="truncate max-w-[140px]">{name}</span>
+                        <button
+                          type="button"
+                          onClick={() => toggleJwWorker(name)}
+                          className="text-slate-400 hover:text-rose-600"
+                          aria-label={`Remove ${name}`}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {jwWorkerPickerOpen && (
+                  <div className="absolute right-0 z-30 w-72 max-w-[calc(100vw-2rem)] mt-1 rounded-lg border border-slate-200 bg-white shadow-lg overflow-hidden">
+                    {workerOptions.length > 6 && (
+                      <div className="p-2 border-b border-slate-100">
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={jwWorkerSearch}
+                            onChange={e => setJwWorkerSearch(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') e.preventDefault();
+                            }}
+                            placeholder="Search workers..."
+                            autoFocus
+                            className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-blue-500"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="max-h-56 overflow-y-auto" role="listbox" aria-multiselectable="true">
+                      {allFilteredJwWorkerFlat.length === 0 ? (
+                        <div className="px-3 py-3 text-[11px] text-slate-500 text-center">
+                          No matching workers found.
+                        </div>
+                      ) : (
+                        <>
+                          {[
+                            { label: 'Selected (Other)', items: groupedFilteredJwWorkerOptions.legacy },
+                            { label: `Tapper Sheet (${groupedFilteredJwWorkerOptions.tappers.length})`, items: groupedFilteredJwWorkerOptions.tappers },
+                            { label: `Office Sheet (${groupedFilteredJwWorkerOptions.office.length})`, items: groupedFilteredJwWorkerOptions.office },
+                            { label: `Supervisor Sheet (${groupedFilteredJwWorkerOptions.supervisors.length})`, items: groupedFilteredJwWorkerOptions.supervisors }
+                          ]
+                            .filter(sec => sec.items.length > 0)
+                            .map(sec => (
+                              <div key={sec.label}>
+                                <div className="px-3 py-1 bg-slate-50 border-y border-slate-100 text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                                  {sec.label}
+                                </div>
+                                {sec.items.map(name => {
+                                  const checked = jwWorkers.some(
+                                    item => item.toLowerCase() === name.toLowerCase()
+                                  );
+                                  return (
+                                    <button
+                                      key={`${sec.label}-${name}`}
+                                      type="button"
+                                      role="option"
+                                      aria-selected={checked}
+                                      onClick={() => toggleJwWorker(name)}
+                                      className={`w-full px-3 py-1.5 text-xs flex items-center gap-2 text-left transition-colors ${
+                                        checked
+                                          ? 'bg-blue-50/70 text-blue-900 font-semibold'
+                                          : 'text-slate-700 hover:bg-slate-50'
+                                      }`}
+                                    >
+                                      <span
+                                        className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                                          checked
+                                            ? 'bg-blue-600 border-blue-600 text-white'
+                                            : 'bg-white border-slate-300'
+                                        }`}
+                                      >
+                                        {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                                      </span>
+                                      <span className="truncate">{name}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ))}
+                        </>
+                      )}
+                    </div>
+
+                    <div className="px-3 py-2 border-t border-slate-100 bg-slate-50 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-3">
+                        {allFilteredJwWorkerFlat.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextMap = new Map<string, string>();
+                              jwWorkers.forEach(w => nextMap.set(w.toLowerCase(), w));
+                              allFilteredJwWorkerFlat.forEach(w => nextMap.set(w.toLowerCase(), w));
+                              setJwWorkers(Array.from(nextMap.values()));
+                            }}
+                            className="text-[11px] font-medium text-blue-600 hover:text-blue-700"
+                          >
+                            Select all
+                          </button>
+                        )}
+                        {jwWorkers.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setJwWorkers([])}
+                            className="text-[11px] font-medium text-slate-600 hover:text-slate-900"
+                          >
+                            Clear all
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setJwWorkerPickerOpen(false);
+                          setJwWorkerSearch('');
+                        }}
+                        className="px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold"
+                      >
+                        Done
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -3512,6 +4786,20 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
               />
             </div>
 
+            {jwWorkers.length > 1 && (parseFloat(jwLaborCost) || 0) > 0 && (
+              <div className="px-3 py-1.5 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-between text-[11px] text-blue-900">
+                <span>
+                  Equal labour split ({jwWorkers.length} workers)
+                </span>
+                <span className="font-bold tabular-nums">
+                  {formatCurrency(
+                    splitAmountEqually(parseFloat(jwLaborCost) || 0, jwWorkers.length)[0]
+                  )}{' '}
+                  / worker
+                </span>
+              </div>
+            )}
+
             <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs">
               <span className="text-slate-500 tabular-nums">
                 Rate/Unit: <strong className="text-slate-800">{formatCurrency(computedJwRate)}</strong>
@@ -3539,14 +4827,67 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
 
           {/* Job Work Ledger Table */}
           <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-bold text-slate-900">Job Work Ledger</h3>
-                <p className="text-xs text-slate-500 tabular-nums">
-                  {filteredJobWorks.length} entries · Loaded from job work page in Google Sheet · Total{' '}
-                  {formatCurrency(filteredJobWorks.reduce((s, r) => s + (r.totalAmount || 0), 0))}
-                </p>
+            <div className="p-4 border-b border-slate-200 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Job Work Ledger</h3>
+                  <p className="text-xs text-slate-500 tabular-nums">
+                    {filteredJobWorks.length} job{filteredJobWorks.length === 1 ? '' : 's'} · Mat. Cost{' '}
+                    <strong className="text-slate-800">{formatCurrency(jwTotalMaterialCost)}</strong> · Labour{' '}
+                    <strong className="text-slate-800">{formatCurrency(jwTotalLaborShare)}</strong> · Other{' '}
+                    <strong className="text-slate-800">{formatCurrency(jwTotalOtherExp)}</strong> · Total Expense{' '}
+                    <strong className="text-slate-900">{formatCurrency(jwTotalExpense)}</strong>
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setJwLedgerView('entries')}
+                      className={`px-2.5 py-1 rounded-md transition-colors ${
+                        jwLedgerView === 'entries'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      Job Entries
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setJwLedgerView('worker_labour')}
+                      className={`px-2.5 py-1 rounded-md transition-colors ${
+                        jwLedgerView === 'worker_labour'
+                          ? 'bg-white text-blue-700 shadow-sm'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      Worker-Wise Labour
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleExportJobWorkPdf}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
+                    title="Export date-wise worker labour report as PDF"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void refreshMasterLists()}
+                    disabled={isLoadingMasters}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-50"
+                    title="Reload Job Work Ledger from job work page in Google Sheet"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMasters ? 'animate-spin' : ''}`} />
+                    <span>Reload</span>
+                  </button>
+                </div>
               </div>
+
+              {/* Filters Row: Search, Worker, Status, Date Range */}
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -3559,6 +4900,19 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                   />
                 </div>
                 <select
+                  value={jwWorkerFilter}
+                  onChange={e => setJwWorkerFilter(e.target.value)}
+                  aria-label="Filter by worker"
+                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-500 max-w-[165px]"
+                >
+                  <option value="ALL">All Workers ({jwLedgerWorkerOptions.length})</option>
+                  {jwLedgerWorkerOptions.map(w => (
+                    <option key={w} value={w}>
+                      {w}
+                    </option>
+                  ))}
+                </select>
+                <select
                   value={jwStatusFilter}
                   onChange={e =>
                     setJwStatusFilter(e.target.value as 'ALL' | 'Completed' | 'In Progress' | 'Verified')
@@ -3570,114 +4924,455 @@ export const TaskManagementView: React.FC<TaskManagementViewProps> = ({
                   <option value="In Progress">In Progress</option>
                   <option value="Verified">Verified</option>
                 </select>
-                <button
-                  type="button"
-                  onClick={() => void refreshMasterLists()}
-                  disabled={isLoadingMasters}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-50"
-                  title="Reload Job Work Ledger from job work page in Google Sheet"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMasters ? 'animate-spin' : ''}`} />
-                  <span>Reload</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="date"
+                    value={jwStartDate}
+                    onChange={e => setJwStartDate(e.target.value)}
+                    aria-label="From date"
+                    title="From date"
+                    className="px-2 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-500"
+                  />
+                  <span className="text-[11px] text-slate-400">to</span>
+                  <input
+                    type="date"
+                    value={jwEndDate}
+                    onChange={e => setJwEndDate(e.target.value)}
+                    aria-label="To date"
+                    title="To date"
+                    className="px-2 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-500"
+                  />
+                  {(jwStartDate || jwEndDate || jwWorkerFilter !== 'ALL') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setJwStartDate('');
+                        setJwEndDate('');
+                        setJwWorkerFilter('ALL');
+                      }}
+                      className="text-[11px] font-medium text-rose-600 hover:text-rose-700 whitespace-nowrap"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 
-            <div className="overflow-x-auto max-h-[540px]">
-              <table className="w-full text-left text-xs text-slate-700">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold sticky top-0">
-                  <tr>
-                    <th className="py-3 px-3 whitespace-nowrap">Date</th>
-                    <th className="py-3 px-3">Site // Job</th>
-                    <th className="py-3 px-3">Worker &amp; Material</th>
-                    <th className="py-3 px-3 text-right whitespace-nowrap">Labour</th>
-                    <th className="py-3 px-3 text-right whitespace-nowrap">Mat. Cost</th>
-                    <th className="py-3 px-3 text-right whitespace-nowrap">Total</th>
-                    <th className="py-3 px-3">Status</th>
-                    <th className="py-3 px-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {filteredJobWorks.length === 0 ? (
+            {jwLedgerView === 'entries' ? (
+              <div className="overflow-x-auto max-h-[540px]">
+                <table className="w-full text-left text-xs text-slate-700">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold sticky top-0 z-10">
                     <tr>
-                      <td colSpan={8} className="py-12 px-4 text-center text-slate-500">
-                        {isLoadingMasters
-                          ? 'Loading job work page from Google Sheet...'
-                          : mergedJobWorkRecords.length === 0
-                          ? 'No entries found in the job work page in Google Sheet yet.'
-                          : 'No job work records match your filters.'}
-                      </td>
+                      <th className="py-3 px-2.5 whitespace-nowrap">Date</th>
+                      <th className="py-3 px-2.5">Site // Job</th>
+                      <th className="py-3 px-2.5">Workers</th>
+                      <th className="py-3 px-2.5 text-right whitespace-nowrap">Qty</th>
+                      <th className="py-3 px-2.5 text-right whitespace-nowrap">Mat. Qty</th>
+                      <th className="py-3 px-2.5 text-right whitespace-nowrap">Mat. Cost</th>
+                      <th className="py-3 px-2.5 text-right whitespace-nowrap">Labour</th>
+                      <th className="py-3 px-2.5 text-right whitespace-nowrap">Other</th>
+                      <th className="py-3 px-2.5 text-right whitespace-nowrap">Total Expense</th>
+                      <th className="py-3 px-2.5">Status</th>
+                      <th className="py-3 px-2.5 text-right">Actions</th>
                     </tr>
-                  ) : (
-                    filteredJobWorks.slice(0, 100).map(r => (
-                      <tr key={r.id} className="hover:bg-slate-50 transition-colors">
-                        <td className="py-2.5 px-3 whitespace-nowrap tabular-nums text-slate-600">
-                          {r.date || formatDDMMYY(r.isoDate)}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <div className="font-semibold text-slate-900">{r.site}</div>
-                          <div className="text-[11px] text-slate-500">
-                            {r.jobType}
-                            {r.unitsDone ? ` · ${formatNumber(r.unitsDone)} ${r.unitType || ''}` : ''}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <div className="font-medium text-slate-800">{r.worker}</div>
-                          <div className="text-[11px] text-slate-500">
-                            {r.materialUsed
-                              ? `${r.materialUsed}${r.materialQty ? ` (${formatNumber(r.materialQty)})` : ''}`
-                              : 'No material logged'}
-                          </div>
-                          {(r.monitoringStaff || r.accountingStaff) && (
-                            <div className="text-[11px] text-slate-400">
-                              {r.monitoringStaff ? `Mon: ${r.monitoringStaff}` : ''}
-                              {r.monitoringStaff && r.accountingStaff ? ' · ' : ''}
-                              {r.accountingStaff ? `Acc: ${r.accountingStaff}` : ''}
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-right tabular-nums">{formatCurrency(r.laborCost)}</td>
-                        <td className="py-2.5 px-3 text-right tabular-nums">{formatCurrency(r.materialCost)}</td>
-                        <td className="py-2.5 px-3 text-right tabular-nums font-bold text-slate-900">
-                          {formatCurrency(r.totalAmount)}
-                        </td>
-                        <td className="py-2.5 px-3 whitespace-nowrap">
-                          <span
-                            className={`font-semibold ${
-                              r.status === 'Verified' || r.status === 'Completed'
-                                ? 'text-emerald-700'
-                                : 'text-amber-700'
-                            }`}
-                          >
-                            {r.status}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleEditJobWork(r)}
-                              className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100"
-                              title="Edit job work"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteJobWork(r)}
-                              className="p-1.5 rounded-md text-slate-500 hover:text-rose-700 hover:bg-rose-50"
-                              title="Delete job work"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredJobWorks.length === 0 ? (
+                      <tr>
+                        <td colSpan={11} className="py-12 px-4 text-center text-slate-500">
+                          {isLoadingMasters
+                            ? 'Loading job work page from Google Sheet...'
+                            : mergedJobWorkRecords.length === 0
+                            ? 'No entries found in the job work page in Google Sheet yet.'
+                            : 'No job work records match your filters.'}
                         </td>
                       </tr>
-                    ))
+                    ) : (
+                      filteredJobWorks.slice(0, 150).map(r => {
+                        const workers = parseWorkerNames(r.worker);
+                        const workerCount = Math.max(1, workers.length);
+                        const perWorkerLabor = splitAmountEqually(r.laborCost || 0, workerCount)[0];
+                        const rowTotal =
+                          r.totalAmount > 0
+                            ? r.totalAmount
+                            : (r.materialCost || 0) + (r.laborCost || 0) + (r.otherExp || 0);
+                        return (
+                          <tr key={r.id} className="hover:bg-slate-50 transition-colors">
+                            <td className="py-2.5 px-2.5 whitespace-nowrap tabular-nums text-slate-600">
+                              {r.date || formatDDMMYY(r.isoDate)}
+                            </td>
+                            <td className="py-2.5 px-2.5">
+                              <div className="font-semibold text-slate-900">{r.site}</div>
+                              <div className="text-[11px] text-slate-500">{r.jobType}</div>
+                            </td>
+                            <td className="py-2.5 px-2.5">
+                              <div className="font-medium text-slate-800">
+                                {workers.length > 1 ? (
+                                  <div className="flex flex-col gap-0.5">
+                                    {workers.map(w => (
+                                      <span key={w} className="leading-snug">{w}</span>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  r.worker || 'Unassigned'
+                                )}
+                              </div>
+                              {(r.monitoringStaff || r.accountingStaff) && (
+                                <div className="text-[10px] text-slate-400">
+                                  {r.monitoringStaff ? `Mon: ${r.monitoringStaff}` : ''}
+                                  {r.monitoringStaff && r.accountingStaff ? ' · ' : ''}
+                                  {r.accountingStaff ? `Acc: ${r.accountingStaff}` : ''}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right whitespace-nowrap tabular-nums">
+                              {r.unitsDone > 0 ? (
+                                <div>
+                                  <div className="font-semibold text-slate-900">
+                                    {formatNumber(r.unitsDone)} {r.unitType || ''}
+                                  </div>
+                                  {workerCount > 1 && (
+                                    <div className="text-[10px] text-slate-500">
+                                      {(Math.round((r.unitsDone / workerCount) * 100) / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })} / worker
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right tabular-nums">
+                              {r.materialQty > 0 || r.materialUsed ? (
+                                <div>
+                                  <div className="font-medium text-slate-900 whitespace-nowrap">
+                                    {r.materialQty > 0 ? formatNumber(r.materialQty) : '-'}
+                                  </div>
+                                  {r.materialUsed && (
+                                    <div className="text-[10px] text-slate-500 truncate max-w-[110px] ml-auto" title={r.materialUsed}>
+                                      {r.materialUsed}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-700">
+                              {formatCurrency(r.materialCost || 0)}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right tabular-nums whitespace-nowrap">
+                              <div className="font-medium text-slate-900">{formatCurrency(r.laborCost || 0)}</div>
+                              {workerCount > 1 && (
+                                <div className="text-[10px] font-medium text-blue-700">
+                                  {formatCurrency(perWorkerLabor)} × {workerCount}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-700">
+                              {formatCurrency(r.otherExp || 0)}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right tabular-nums font-bold text-slate-900 whitespace-nowrap">
+                              {formatCurrency(rowTotal)}
+                            </td>
+                            <td className="py-2.5 px-2.5 whitespace-nowrap">
+                              <span
+                                className={`font-semibold ${
+                                  r.status === 'Verified' || r.status === 'Completed'
+                                    ? 'text-emerald-700'
+                                    : 'text-amber-700'
+                                }`}
+                              >
+                                {r.status}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleEditJobWork(r)}
+                                  className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+                                  title="Edit job work"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteJobWork(r)}
+                                  className="p-1.5 rounded-md text-slate-500 hover:text-rose-700 hover:bg-rose-50"
+                                  title="Delete job work"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                  {filteredJobWorks.length > 0 && (
+                    <tfoot className="bg-slate-100 border-t-2 border-slate-200 font-bold text-slate-900 sticky bottom-0">
+                      <tr>
+                        <td colSpan={4} className="py-2.5 px-2.5 text-xs">
+                          Total ({filteredJobWorks.length} job{filteredJobWorks.length === 1 ? '' : 's'})
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right tabular-nums whitespace-nowrap">
+                          {jwEntriesTotals.matQty > 0 ? formatNumber(jwEntriesTotals.matQty) : '-'}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right tabular-nums whitespace-nowrap">
+                          {formatCurrency(jwEntriesTotals.matCost)}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right tabular-nums whitespace-nowrap">
+                          {formatCurrency(jwEntriesTotals.labor)}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right tabular-nums whitespace-nowrap">
+                          {formatCurrency(jwEntriesTotals.other)}
+                        </td>
+                        <td className="py-2.5 px-2.5 text-right tabular-nums whitespace-nowrap text-blue-700">
+                          {formatCurrency(jwEntriesTotals.total)}
+                        </td>
+                        <td colSpan={2} />
+                      </tr>
+                    </tfoot>
                   )}
-                </tbody>
-              </table>
-            </div>
+                </table>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200 max-h-[600px] overflow-y-auto">
+                {/* Worker-Wise Summary */}
+                <div className="p-3 bg-slate-50/60">
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="text-[11px] font-bold uppercase tracking-wide text-slate-600">
+                      Worker-Wise Expense Summary (Equal Split Applied)
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {jwWorkerSummaries.length} worker{jwWorkerSummaries.length === 1 ? '' : 's'}
+                    </div>
+                  </div>
+                  {jwWorkerSummaries.length === 0 ? (
+                    <div className="py-4 text-center text-xs text-slate-500">
+                      No worker entries found for the selected filters.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto bg-white border border-slate-200 rounded-lg">
+                      <table className="w-full text-left text-xs text-slate-700">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold">
+                          <tr>
+                            <th className="py-2 px-2.5">Worker Name</th>
+                            <th className="py-2 px-2 text-right whitespace-nowrap">Jobs</th>
+                            <th className="py-2 px-2">Split Qty</th>
+                            <th className="py-2 px-2 text-right whitespace-nowrap">Mat. Qty</th>
+                            <th className="py-2 px-2 text-right whitespace-nowrap">Mat. Cost</th>
+                            <th className="py-2 px-2 text-right whitespace-nowrap">Labour</th>
+                            <th className="py-2 px-2 text-right whitespace-nowrap">Other</th>
+                            <th className="py-2 px-2.5 text-right whitespace-nowrap">Total Expense</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {jwWorkerSummaries.map(ws => {
+                            const isSelected = jwWorkerFilter.toLowerCase() === ws.worker.toLowerCase();
+                            return (
+                              <tr
+                                key={ws.worker}
+                                onClick={() =>
+                                  setJwWorkerFilter(isSelected ? 'ALL' : ws.worker)
+                                }
+                                className={`cursor-pointer transition-colors ${
+                                  isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                                }`}
+                                title={isSelected ? 'Click to show all workers' : `Click to filter date-wise list for ${ws.worker}`}
+                              >
+                                <td className="py-2 px-2.5 font-semibold text-slate-900">
+                                  {ws.worker}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums text-slate-600">
+                                  {ws.entriesCount}
+                                </td>
+                                <td className="py-2 px-2 text-[11px] text-slate-600 tabular-nums">
+                                  {formatQtySummary(ws.qtyByUnit)}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums text-slate-700 whitespace-nowrap">
+                                  {ws.totalMaterialQtyShare > 0
+                                    ? ws.totalMaterialQtyShare.toLocaleString('en-IN', { maximumFractionDigits: 2 })
+                                    : '-'}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums text-slate-700 whitespace-nowrap">
+                                  {formatCurrency(ws.totalMaterialCostShare)}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums font-medium text-slate-900 whitespace-nowrap">
+                                  {formatCurrency(ws.totalLaborShare)}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums text-slate-700 whitespace-nowrap">
+                                  {formatCurrency(ws.totalOtherExpShare)}
+                                </td>
+                                <td className="py-2 px-2.5 text-right font-bold text-blue-700 tabular-nums whitespace-nowrap">
+                                  {formatCurrency(ws.totalExpenseShare)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                          <tr className="bg-slate-100 font-bold text-slate-900">
+                            <td className="py-2 px-2.5">Grand Total</td>
+                            <td className="py-2 px-2 text-right tabular-nums">
+                              {jwWorkerSummaries.reduce((s, w) => s + w.entriesCount, 0)}
+                            </td>
+                            <td className="py-2 px-2 text-[11px] text-slate-600 font-normal">
+                              Equal split
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                              {(() => {
+                                const sumMatQty = jwWorkerSummaries.reduce(
+                                  (s, w) => s + w.totalMaterialQtyShare,
+                                  0
+                                );
+                                return sumMatQty > 0
+                                  ? sumMatQty.toLocaleString('en-IN', { maximumFractionDigits: 2 })
+                                  : '-';
+                              })()}
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                              {formatCurrency(jwTotalMaterialCost)}
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                              {formatCurrency(jwTotalLaborShare)}
+                            </td>
+                            <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                              {formatCurrency(jwTotalOtherExp)}
+                            </td>
+                            <td className="py-2 px-2.5 text-right tabular-nums whitespace-nowrap text-blue-700">
+                              {formatCurrency(jwTotalExpense)}
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Date-Wise Detailed Labour & Expense Charges */}
+                <div>
+                  <div className="px-3 py-2 bg-slate-100/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wide text-slate-600">
+                      Date-Wise Worker Labour &amp; Expense List
+                    </span>
+                    <span className="text-[11px] font-semibold text-slate-700 tabular-nums">
+                      Mat: {formatCurrency(jwTotalMaterialCost)} · Lab: {formatCurrency(jwTotalLaborShare)} · Other: {formatCurrency(jwTotalOtherExp)} · Total: {formatCurrency(jwTotalExpense)}
+                    </span>
+                  </div>
+
+                  {jwDateGroups.length === 0 ? (
+                    <div className="py-10 text-center text-xs text-slate-500">
+                      No date-wise labour records match your selected filters.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs text-slate-700">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold sticky top-0">
+                          <tr>
+                            <th className="py-2 px-2.5">Worker</th>
+                            <th className="py-2 px-2.5">Site // Job</th>
+                            <th className="py-2 px-2 text-right whitespace-nowrap">Qty</th>
+                            <th className="py-2 px-2 text-right whitespace-nowrap">Mat. Qty</th>
+                            <th className="py-2 px-2 text-right whitespace-nowrap">Mat. Cost</th>
+                            <th className="py-2 px-1.5 text-center whitespace-nowrap">Split</th>
+                            <th className="py-2 px-2 text-right whitespace-nowrap">Labour</th>
+                            <th className="py-2 px-2 text-right whitespace-nowrap">Other</th>
+                            <th className="py-2 px-2.5 text-right whitespace-nowrap">Total Exp.</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {jwDateGroups.map(group => (
+                            <React.Fragment key={group.isoDate || group.displayDate}>
+                              <tr className="bg-blue-50/70 border-y border-blue-100">
+                                <td colSpan={4} className="py-1.5 px-2.5 font-bold text-blue-900 text-[11px]">
+                                  Date: {group.displayDate} · {group.rows.length} worker entr{group.rows.length === 1 ? 'y' : 'ies'}
+                                </td>
+                                <td colSpan={5} className="py-1.5 px-2.5 text-right font-bold text-blue-900 text-[11px] tabular-nums whitespace-nowrap">
+                                  Mat: {formatCurrency(group.totalMaterialCost)} · Lab: {formatCurrency(group.totalLabor)} · Other: {formatCurrency(group.totalOtherExp)} · Day Total: {formatCurrency(group.totalExpense)}
+                                </td>
+                              </tr>
+                              {group.rows.map(row => (
+                                <tr key={row.id} className="hover:bg-slate-50">
+                                  <td className="py-2 px-2.5 font-semibold text-slate-900">
+                                    {row.worker}
+                                  </td>
+                                  <td className="py-2 px-2.5">
+                                    <div className="font-medium text-slate-800">{row.site}</div>
+                                    <div className="text-[11px] text-slate-500">{row.jobType}</div>
+                                  </td>
+                                  <td className="py-2 px-2 text-right whitespace-nowrap tabular-nums">
+                                    {row.totalUnitsDone > 0 ? (
+                                      <div>
+                                        <div className="font-medium text-slate-900">
+                                          {row.splitUnitsDone.toLocaleString('en-IN', { maximumFractionDigits: 2 })} {row.unitType}
+                                        </div>
+                                        {row.totalWorkers > 1 && (
+                                          <div className="text-[10px] text-slate-500">
+                                            of {formatNumber(row.totalUnitsDone)} {row.unitType}
+                                          </div>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <span className="text-slate-400">-</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-2 text-right tabular-nums">
+                                    {row.materialQty > 0 || row.materialUsed ? (
+                                      <div>
+                                        <div className="font-medium text-slate-900 whitespace-nowrap">
+                                          {row.materialQty > 0
+                                            ? row.splitMaterialQty.toLocaleString('en-IN', { maximumFractionDigits: 2 })
+                                            : '-'}
+                                        </div>
+                                        {row.materialUsed && (
+                                          <div className="text-[10px] text-slate-500 truncate max-w-[96px] ml-auto" title={row.materialUsed}>
+                                            {row.materialUsed}
+                                          </div>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <span className="text-slate-400">-</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-2 text-right tabular-nums text-slate-700 whitespace-nowrap">
+                                    {formatCurrency(row.allocatedMaterialCost)}
+                                  </td>
+                                  <td className="py-2 px-1.5 text-center whitespace-nowrap">
+                                    <span
+                                      className={`text-[11px] font-semibold ${
+                                        row.totalWorkers > 1 ? 'text-blue-700' : 'text-slate-500'
+                                      }`}
+                                      title={row.totalWorkers > 1 ? `Shared by: ${row.allWorkers.join(', ')}` : 'Single worker'}
+                                    >
+                                      1/{row.totalWorkers}
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-2 text-right tabular-nums font-medium text-slate-900 whitespace-nowrap">
+                                    <div>{formatCurrency(row.allocatedLaborCost)}</div>
+                                    {row.totalWorkers > 1 && (
+                                      <div className="text-[10px] text-slate-400 font-normal">
+                                        of {formatCurrency(row.totalLaborCost)}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-2 text-right tabular-nums text-slate-700 whitespace-nowrap">
+                                    {formatCurrency(row.allocatedOtherExp)}
+                                  </td>
+                                  <td className="py-2 px-2.5 text-right tabular-nums font-bold text-slate-900 whitespace-nowrap">
+                                    {formatCurrency(row.allocatedTotalExpense)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </React.Fragment>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

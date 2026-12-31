@@ -2138,13 +2138,26 @@ export function parseCsvToTaskManagementRecords(csvText: string): TaskItem[] {
     const rawDue = String(getVal(row, ['Due Date', 'Date']) || '').trim();
     const dueDate = rawDue ? (parseDateToIso(rawDue) || rawDue) : '';
 
+    const parseOptNum = (v: unknown): number | undefined => {
+      const cleaned = String(v ?? '').replace(/[₹,\s]/g, '').trim();
+      if (!cleaned) return undefined;
+      const num = Number(cleaned);
+      return Number.isFinite(num) && num >= 0 ? num : undefined;
+    };
+    const site = String(getVal(row, ['Place of Work', 'Site // Block', 'Site', 'Work Place', 'Location']) || '').trim();
+    const salary = parseOptNum(getVal(row, ['Salary', 'Labour Cost', 'Labor Cost', 'Wages']));
+    const expenses = parseOptNum(getVal(row, ['Expenses', 'Expense', 'Other Exp', 'Other Expenses']));
+
     records.push({
       id: String(getVal(row, ['ID']) || `task-sheet-row-${idx + 2}`).trim(),
       title,
+      ...(site ? { site } : {}),
       assignee: String(getVal(row, ['Assigned To', 'Assignee', 'Employee Name']) || '').trim() || 'Unassigned',
       dueDate,
       priority: normPriority(String(getVal(row, ['Priority']) || '')),
       status: normStatus(String(getVal(row, ['Status']) || '')),
+      ...(salary !== undefined ? { salary } : {}),
+      ...(expenses !== undefined ? { expenses } : {}),
       notes: String(getVal(row, ['Instructions / Notes', 'Instructions', 'Notes', 'Note']) || '').trim(),
       replyNote: String(getVal(row, ['Reply Note', 'Reply', 'Replay Note']) || '').trim(),
       createdAt: String(getVal(row, ['Created At', 'Created']) || '').trim() || new Date().toISOString(),
@@ -2333,6 +2346,131 @@ export async function fetchLiveJobSheetCatalog(
   }
 
   return { data: { jobTypes: [], materials: [] }, source: 'empty_job_sheet' };
+}
+
+export function parseCsvToTaskTitles(csvText: string): string[] {
+  const withoutBom = (csvText || '').replace(/^\uFEFF/, '');
+  if (!withoutBom.trim()) return [];
+
+  const parseResult = Papa.parse<string[]>(withoutBom, {
+    header: false,
+    skipEmptyLines: true
+  });
+  const rows = parseResult.data || [];
+  if (rows.length === 0) return [];
+
+  const firstLower = (rows[0] || []).map(h => String(h || '').trim().toLowerCase());
+  // Guard against unrelated fallback tabs (Sheet1, Sheet4, Task Management)
+  if (
+    firstLower.some(
+      h =>
+        h === 'worker name' ||
+        h === 'name of tapper' ||
+        h === 'site//block' ||
+        h === 'latex' ||
+        h === 'scrap' ||
+        h === 'assigned to' ||
+        h === 'reply note'
+    )
+  ) {
+    return [];
+  }
+
+  const hasHeader = firstLower.some(
+    h => h === 'task title' || h === 'title' || h === 'task name' || h.includes('task title')
+  );
+  const startIdx = hasHeader ? 1 : 0;
+
+  let colTitle = 1;
+  if (hasHeader) {
+    const found = firstLower.findIndex(
+      h => h === 'task title' || h === 'title' || h === 'task name' || h.includes('task title')
+    );
+    if (found >= 0) colTitle = found;
+  } else if ((rows[0] || []).length === 1) {
+    colTitle = 0;
+  }
+
+  const map = new Map<string, string>();
+  for (let i = startIdx; i < rows.length; i++) {
+    const val = String(rows[i]?.[colTitle] ?? '').trim();
+    if (!val) continue;
+    const lower = val.toLowerCase();
+    if (lower === 'task title' || lower === 'title' || lower === 'task name') continue;
+    if (!map.has(lower)) {
+      map.set(lower, val);
+    }
+  }
+  return Array.from(map.values());
+}
+
+export async function fetchLiveTaskTitles(
+  targetUrl: string = DEFAULT_SHEET_URL
+): Promise<{ data: string[]; source: string }> {
+  try {
+    const res = await authFetch(`/api/task-titles-data?url=${encodeURIComponent(targetUrl)}`, { cache: 'no-store' });
+    if (res.ok) {
+      const result = await res.json();
+      if (result.success && Array.isArray(result.data)) {
+        return { data: result.data, source: result.source || 'live_google_sheet_task_titles' };
+      }
+    }
+  } catch (err) {
+    console.warn('Backend /api/task-titles-data failed:', err);
+  }
+
+  const sheetIdMatch = targetUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
+  const sheetId = sheetIdMatch?.[1] || MASTER_SPREADSHEET_ID;
+
+  if (!sheetIdMatch || sheetId === MASTER_SPREADSHEET_ID) {
+    try {
+      const scriptUrl = getEffectiveAppsScriptUrl();
+      if (scriptUrl) {
+        const sep = scriptUrl.includes('?') ? '&' : '?';
+        const res = await fetch(`${scriptUrl}${sep}sheet=taskTitle&t=${Date.now()}`, { cache: 'no-store' });
+        if (res.ok) {
+          const json = await res.json();
+          if (json?.success && Array.isArray(json.rows)) {
+            const rows = json.rows as Array<Record<string, any>>;
+            const isFallback =
+              rows.length > 0 &&
+              Object.prototype.hasOwnProperty.call(rows[0], 'Worker Name') &&
+              !Object.prototype.hasOwnProperty.call(rows[0], 'Task Title');
+            if (!isFallback) {
+              const map = new Map<string, string>();
+              rows.forEach(row => {
+                const title = String(row['Task Title'] ?? row['Title'] ?? row['Task Name'] ?? '').trim();
+                if (title && !map.has(title.toLowerCase())) {
+                  map.set(title.toLowerCase(), title);
+                }
+              });
+              return { data: Array.from(map.values()), source: 'live_apps_script_task_titles' };
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall back to GViz CSV below
+    }
+  }
+
+  if (targetUrl.includes('docs.google.com/spreadsheets')) {
+    const gvizUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent('Task Titles')}`;
+    try {
+      const response = await fetch(gvizUrl, { mode: 'cors', cache: 'no-store' });
+      if (response.ok) {
+        const csvText = await response.text();
+        const parsed = parseCsvToTaskTitles(csvText);
+        if (parsed.length > 0) {
+          return { data: parsed, source: 'live_google_sheet_task_titles_direct' };
+        }
+      }
+    } catch (err) {
+      console.warn('Direct Task Titles sheet fetch failed:', err);
+    }
+  }
+
+  return { data: [], source: 'empty_task_titles_sheet' };
 }
 
 export function parseCsvToMaterialRecords(csvText: string): MaterialItem[] {

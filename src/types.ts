@@ -387,6 +387,8 @@ export interface TaskItem {
   materialName?: string;
   materialQty?: number;
   estimatedCost?: number;
+  salary?: number;
+  expenses?: number;
   notes: string;
   replyNote?: string;
   linkedJobWorkId?: string;
@@ -553,6 +555,7 @@ export interface DataEntryStore {
   siteBalanceStocks?: Record<string, SiteBalanceStockRecord>;
   staffDetails?: StaffMemberRecord[];
   customJobTypes?: string[];
+  customTaskTitles?: string[];
   attendanceRecords?: AttendanceRecord[];
   attendanceAdvances?: AdvanceRecord[];
   attendanceIncentives?: AttendanceIncentiveRecord[];

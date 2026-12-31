@@ -3759,6 +3759,16 @@ function parseTaskManagementCsvRows(csvText: string) {
   const idxReplyNote = findCol(["reply note", "reply", "replay note"], 7);
   const idxCreated = findCol(["created at", "created"], 8);
   const idxUpdated = findCol(["updated at", "updated"], 9);
+  const idxSite = findCol(["place of work", "site // block", "site", "work place", "location"], -1);
+  const idxSalary = findCol(["salary", "labour cost", "labor cost", "wages"], -1);
+  const idxExpenses = findCol(["expenses", "expense", "other exp", "other expenses"], -1);
+
+  const parseOptNum = (v: unknown): number | undefined => {
+    const cleaned = String(v ?? "").replace(/[₹,\s]/g, "").trim();
+    if (!cleaned) return undefined;
+    const num = Number(cleaned);
+    return Number.isFinite(num) && num >= 0 ? num : undefined;
+  };
 
   const normPriority = (val: string) => {
     const s = val.trim().toLowerCase();
@@ -3783,14 +3793,20 @@ function parseTaskManagementCsvRows(csvText: string) {
     if (!title) continue;
     const rawDue = idxDueDate >= 0 ? (cols[idxDueDate] || "").trim() : "";
     const dueDate = rawDue ? (parseDateToIso(rawDue) || rawDue) : "";
+    const site = idxSite >= 0 ? (cols[idxSite] || "").trim() : "";
+    const salary = idxSalary >= 0 ? parseOptNum(cols[idxSalary]) : undefined;
+    const expenses = idxExpenses >= 0 ? parseOptNum(cols[idxExpenses]) : undefined;
 
     records.push({
       id: (idxId >= 0 && cols[idxId] ? cols[idxId].trim() : `task-sheet-row-${i + 1}`),
       title,
+      ...(site ? { site } : {}),
       assignee: (idxAssignee >= 0 && cols[idxAssignee] ? cols[idxAssignee].trim() : "") || "Unassigned",
       dueDate,
       priority: normPriority(idxPriority >= 0 ? (cols[idxPriority] || "") : ""),
       status: normStatus(idxStatus >= 0 ? (cols[idxStatus] || "") : ""),
+      ...(salary !== undefined ? { salary } : {}),
+      ...(expenses !== undefined ? { expenses } : {}),
       notes: idxNotes >= 0 ? (cols[idxNotes] || "").trim() : "",
       replyNote: idxReplyNote >= 0 ? (cols[idxReplyNote] || "").trim() : "",
       createdAt: idxCreated >= 0 && cols[idxCreated] ? cols[idxCreated].trim() : new Date().toISOString(),
@@ -3826,13 +3842,25 @@ app.get("/api/task-management-data", async (req, res) => {
                 const rawDue = String(row["Due Date"] ?? row["Date"] ?? "").trim();
                 const prioRaw = String(row["Priority"] ?? "").trim().toLowerCase();
                 const statusRaw = String(row["Status"] ?? "").trim().toLowerCase();
+                const parseOptNum = (v: unknown): number | undefined => {
+                  const cleaned = String(v ?? "").replace(/[₹,\s]/g, "").trim();
+                  if (!cleaned) return undefined;
+                  const num = Number(cleaned);
+                  return Number.isFinite(num) && num >= 0 ? num : undefined;
+                };
+                const site = String(row["Place of Work"] ?? row["Site // Block"] ?? row["Site"] ?? row["Location"] ?? "").trim();
+                const salary = parseOptNum(row["Salary"] ?? row["Labour Cost"] ?? row["Labor Cost"] ?? row["Wages"]);
+                const expenses = parseOptNum(row["Expenses"] ?? row["Expense"] ?? row["Other Exp"] ?? row["Other Expenses"]);
                 return {
                   id: String(row["ID"] || `task-sheet-row-${idx + 2}`).trim(),
                   title,
+                  ...(site ? { site } : {}),
                   assignee: String(row["Assigned To"] ?? row["Assignee"] ?? "").trim() || "Unassigned",
                   dueDate: rawDue ? (parseDateToIso(rawDue) || rawDue) : "",
                   priority: prioRaw === "urgent" ? "Urgent" : prioRaw === "high" ? "High" : prioRaw === "low" ? "Low" : "Medium",
                   status: statusRaw === "completed" || statusRaw === "done" ? "Completed" : statusRaw === "in progress" ? "In Progress" : "Pending",
+                  ...(salary !== undefined ? { salary } : {}),
+                  ...(expenses !== undefined ? { expenses } : {}),
                   notes: String(row["Instructions / Notes"] ?? row["Instructions"] ?? row["Notes"] ?? "").trim(),
                   replyNote: String(row["Reply Note"] ?? row["Reply"] ?? "").trim(),
                   createdAt: String(row["Created At"] ?? row["Created"] ?? "").trim() || new Date().toISOString(),
@@ -4065,6 +4093,127 @@ app.get("/api/job-sheet-data", async (req, res) => {
     success: true,
     source: "none",
     data: { jobTypes: [], materials: [] },
+    fetchedAt: new Date().toISOString()
+  });
+});
+
+function parseTaskTitlesCsvRows(csvContent: string): string[] {
+  const withoutBom = (csvContent || "").replace(/^\uFEFF/, "");
+  if (!withoutBom.trim()) return [];
+
+  const lines = withoutBom.split(/\r?\n/).filter(line => line.trim().length > 0);
+  if (lines.length === 0) return [];
+
+  const firstCols = splitCsvLine(lines[0]).map(c => c.trim().toLowerCase());
+  if (
+    firstCols.some(
+      h =>
+        h === "worker name" ||
+        h === "name of tapper" ||
+        h === "site//block" ||
+        h === "latex" ||
+        h === "scrap" ||
+        h === "assigned to" ||
+        h === "reply note"
+    )
+  ) {
+    return [];
+  }
+
+  const hasHeader = firstCols.some(
+    h => h === "task title" || h === "title" || h === "task name" || h.includes("task title")
+  );
+  const startIdx = hasHeader ? 1 : 0;
+
+  let colTitle = 1;
+  if (hasHeader) {
+    const found = firstCols.findIndex(
+      h => h === "task title" || h === "title" || h === "task name" || h.includes("task title")
+    );
+    if (found >= 0) colTitle = found;
+  } else if (firstCols.length === 1) {
+    colTitle = 0;
+  }
+
+  const map = new Map<string, string>();
+  for (let i = startIdx; i < lines.length; i++) {
+    const cols = splitCsvLine(lines[i]);
+    const val = String(cols[colTitle] ?? "").trim();
+    if (!val) continue;
+    const lower = val.toLowerCase();
+    if (lower === "task title" || lower === "title" || lower === "task name") continue;
+    if (!map.has(lower)) {
+      map.set(lower, val);
+    }
+  }
+  return Array.from(map.values());
+}
+
+app.get("/api/task-titles-data", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  const reqUrl = (req.query.url as string) || "";
+  const match = reqUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
+  const sheetId = match?.[1] || DEFAULT_SPREADSHEET_ID;
+
+  if (!match || sheetId === DEFAULT_SPREADSHEET_ID) {
+    try {
+      const cfg = loadAppsScriptConfig();
+      if (cfg.url) {
+        const sep = cfg.url.includes("?") ? "&" : "?";
+        const scriptRes = await callAppsScriptEndpoint(`${cfg.url}${sep}sheet=taskTitle`, "GET");
+        if (scriptRes.ok && Array.isArray(scriptRes.data?.rows)) {
+          const rows = scriptRes.data.rows as Array<Record<string, any>>;
+          const isFallback =
+            rows.length > 0 &&
+            Object.prototype.hasOwnProperty.call(rows[0], "Worker Name") &&
+            !Object.prototype.hasOwnProperty.call(rows[0], "Task Title");
+          if (!isFallback) {
+            const map = new Map<string, string>();
+            rows.forEach(row => {
+              const title = String(row["Task Title"] ?? row["Title"] ?? row["Task Name"] ?? "").trim();
+              if (title && !map.has(title.toLowerCase())) {
+                map.set(title.toLowerCase(), title);
+              }
+            });
+            return res.json({
+              success: true,
+              source: "live_apps_script_task_titles",
+              data: Array.from(map.values()),
+              fetchedAt: new Date().toISOString()
+            });
+          }
+        }
+      }
+    } catch {
+      // Fall back to GViz CSV below
+    }
+  }
+
+  const gvizUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent("Task Titles")}`;
+  try {
+    const fetchRes = await fetch(gvizUrl, {
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; Win64) AppleWebKit/537.36" }
+    });
+    if (fetchRes.ok) {
+      const csvText = await fetchRes.text();
+      const parsed = parseTaskTitlesCsvRows(csvText);
+      if (parsed.length > 0) {
+        return res.json({
+          success: true,
+          source: "live_google_sheet_task_titles",
+          data: parsed,
+          fetchedAt: new Date().toISOString()
+        });
+      }
+    }
+  } catch {
+    // Fall through to empty response
+  }
+
+  return res.json({
+    success: true,
+    source: "none",
+    data: [],
     fetchedAt: new Date().toISOString()
   });
 });
@@ -4659,6 +4808,7 @@ const APPS_SCRIPT_BATCH_KEY_BY_SHEET: Record<string, string> = {
   scrapPurchase: "scrapPurchases",
   office: "staffDetails",
   taskManagement: "tasks",
+  taskTitle: "customTaskTitles",
   job: "customJobTypes",
   materials: "materials",
   jobWork: "jobWorks",
@@ -4808,6 +4958,22 @@ function collectPendingAppsScriptBuckets(
     { key: "scrapPurchases", items: (store.scrapPurchases || []).filter(shouldPush) },
     { key: "staffDetails", items: (store.staffDetails || []).filter(shouldPush) },
     { key: "tasks", items: (store.tasks || []).filter(shouldPush) },
+    {
+      key: "customTaskTitles",
+      items: ((store as any).customTaskTitles || [])
+        .map((tt: string) => {
+          const clean = String(tt || "").trim();
+          if (!clean) return null;
+          let hash = 0;
+          for (let i = 0; i < clean.length; i++) {
+            hash = ((hash << 5) - hash + clean.charCodeAt(i)) | 0;
+          }
+          const asciiSlug = clean.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+          const slug = asciiSlug || `ml-${Math.abs(hash).toString(36)}`;
+          return { id: `tt-${slug}`, taskTitle: clean };
+        })
+        .filter((item: any) => item && (forceResync || !cfg.syncedRecordIds[item.id]))
+    },
     {
       key: "customJobTypes",
       items: ((store as any).customJobTypes || [])
@@ -5081,6 +5247,7 @@ function getEmptyDataEntryStore() {
     },
     dailyTappingEntries: [],
     tasks: [],
+    customTaskTitles: [],
     customJobTypes: [],
     materials: [],
     materialPurchases: [],
